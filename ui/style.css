@@ -1,0 +1,42 @@
+:root {
+  color-scheme: light dark;
+  --bg: #f5f6f8;
+  --card: #ffffff;
+  --fg: #1d1d1f;
+  --muted: #6e6e73;
+  --line: #d9d9de;
+  --accent: #0b5fff;
+  --ok: #1a7f37;
+  --bad: #c62828;
+  --cool: #fff4e5;
+  --font: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", system-ui, sans-serif;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #161618; --card: #1f1f22; --fg: #f5f5f7; --muted: #a0a0a8; --line: #333338; --accent: #6aa8ff; --cool: #33291a; }
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; }
+body { background: var(--bg); color: var(--fg); font: 13px/1.5 var(--font); }
+main { max-width: 1200px; margin: 0 auto; padding: 20px 18px 40px; }
+header { display: flex; align-items: center; gap: 10px; }
+h1 { font-size: 18px; margin: 0; letter-spacing: -0.01em; }
+h2 { font-size: 14px; margin: 22px 0 8px; }
+.spacer { flex: 1; }
+.sub { color: var(--muted); margin: 6px 0 0; }
+button { font: inherit; padding: 5px 12px; border: 1px solid var(--line); border-radius: 7px; background: var(--card); color: var(--fg); cursor: pointer; }
+button:hover { border-color: var(--accent); }
+.badge { font-size: 12px; padding: 2px 9px; border-radius: 999px; border: 1px solid var(--line); }
+.badge.ok { color: var(--ok); border-color: var(--ok); }
+.badge.bad { color: var(--bad); border-color: var(--bad); }
+.badge.none { color: var(--muted); }
+.grid { display: flex; flex-wrap: wrap; gap: 8px; }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px; min-width: 110px; }
+.card .k { font-size: 11px; color: var(--muted); }
+.card .v { font-size: 14px; font-variant-numeric: tabular-nums; word-break: break-all; }
+.table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 8px; background: var(--card); }
+table { border-collapse: collapse; width: 100%; font-size: 12px; }
+th, td { text-align: left; padding: 4px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; font-variant-numeric: tabular-nums; }
+th { font-weight: 600; color: var(--muted); position: sticky; top: 0; background: var(--card); }
+tr.cooling td { background: var(--cool); }
+tbody tr:last-child td { border-bottom: 0; }
+footer { margin-top: 16px; color: var(--muted); font-size: 12px; display: flex; gap: 12px; flex-wrap: wrap; }

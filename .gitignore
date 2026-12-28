@@ -1,0 +1,34 @@
+# --- never commit: real local runtime data / credentials -----------------
+egress.config.json
+.gh_token
+.env
+.env.*
+*.pem
+*.key
+secrets*
+token*
+
+# --- internal backups / history -------------------------------------------
+*.pre-*
+*.bak
+backups-*
+backup-*
+
+# --- runtime state, logs, acceptance artifacts ----------------------------
+zen-multi-egress-state.json
+*state*.json
+*.log
+logs/
+acceptance-report*
+acceptance-state*
+
+# --- dependencies / build / coverage -------------------------------------
+node_modules/
+coverage/
+.nyc_output/
+dist/
+*.tgz
+
+# --- editor / OS ----------------------------------------------------------
+.DS_Store
+*.swp

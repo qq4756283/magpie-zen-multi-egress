@@ -1,0 +1,33 @@
+{
+  "$comment": "Example configuration only. Copy to egress.config.json (gitignored) and edit: replace every placeholder with your own values. Never commit a real config — it contains your proxy endpoints and may contain credentials.",
+  "egress": [
+    {
+      "spec": "http://192.0.2.10:8080",
+      "label": "pool-a",
+      "fresh": true,
+      "retries": 2
+    },
+    {
+      "spec": "env:HTTPS_PROXY",
+      "label": "EPG-SG",
+      "fresh": true,
+      "retries": 1
+    },
+    {
+      "spec": "direct",
+      "label": "direct",
+      "fresh": false
+    }
+  ],
+  "strategy": "failover",
+  "maxAttempts": 16,
+  "maxAttemptsPerGroup": 8,
+  "cooldownSecs": 300,
+  "transportCooldownSecs": 20,
+  "timeoutMs": 60000,
+  "selfCheckSecs": 300,
+  "selfCheckMs": 60000,
+  "selfCheckBackoffSecs": [300, 900, 3600],
+  "freshCooldownSecs": 30,
+  "uiPort": 14327
+}

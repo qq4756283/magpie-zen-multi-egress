@@ -1,0 +1,74 @@
+{
+  "name": "magpie-zen-multi-egress",
+  "version": "0.2.0",
+  "description": "OpenCode Zen multi-egress provider for Magpie: keeps the OpenCode 2.2.5 request shape and rotates distinct egress blocks on 429/403/transport failures, turning N clean exit IPs into N free-tier quotas. Adds a read-only local status UI and credential-safe logging.",
+  "type": "module",
+  "main": "./index.mjs",
+  "exports": {
+    ".": "./index.mjs"
+  },
+  "files": [
+    "package.json",
+    "index.mjs",
+    "ui.mjs",
+    "lib",
+    "ui",
+    "page",
+    "egress.config.example.json",
+    "test",
+    "README.md",
+    "LICENSE",
+    "SECURITY.md",
+    "CHANGELOG.md"
+  ],
+  "scripts": {
+    "check": "node --check index.mjs && node --check lib/egress.mjs && node --check ui.mjs && node --check test/unit.test.mjs && node --check test/acceptance.mjs",
+    "test": "node --test test/unit.test.mjs"
+  },
+  "engines": {
+    "node": ">=20",
+    "magpie": ">=0.1.1340"
+  },
+  "keywords": [
+    "magpie",
+    "magpie-plugin",
+    "opencode",
+    "opencode-zen",
+    "free-tier",
+    "multi-egress",
+    "proxy-rotation"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/qq4756283/magpie-zen-multi-egress.git"
+  },
+  "homepage": "https://github.com/qq4756283/magpie-zen-multi-egress",
+  "bugs": {
+    "url": "https://github.com/qq4756283/magpie-zen-multi-egress/issues"
+  },
+  "magpie": {
+    "name": "OpenCode Zen Multi-Egress",
+    "summary": {
+      "en": "OpenCode Zen free models with transparent multi-egress failover: keeps the OpenCode 2.2.5 fingerprint and retries 429/403/transport failures on the next egress block.",
+      "zh": "OpenCode Zen 免费模型的多出口故障切换：保持 OpenCode 2.2.5 请求特征，429/403/网络失败时自动换下一个出口块重试。"
+    },
+    "page": {
+      "title": "OpenCode Zen Multi-Egress",
+      "titles": {
+        "en": "OpenCode Zen Multi-Egress",
+        "zh": "OpenCode Zen Multi-Egress"
+      },
+      "file": "page/index.html",
+      "icon": "page/icon.svg",
+      "keepAlive": true,
+      "service": {
+        "port": 14327,
+        "option": "uiPort"
+      }
+    },
+    "options": {
+      "uiPort": 14327
+    }
+  }
+}

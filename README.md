@@ -1,0 +1,174 @@
+# magpie-zen-multi-egress
+
+A [Magpie](https://github.com/yetone/magpie) provider plugin for the **OpenCode Zen**
+free models with **transparent multi-egress failover** and a **read-only local status UI**.
+
+It keeps the OpenCode 2.2.5 request shape (via
+[`@magpie-community/opencode-zen-free-auth`](https://www.npmjs.com/package/@magpie-community/opencode-zen-free-auth))
+and, on a 429 / 403 / 5xx / transport failure, retries the same request through the next
+egress block. Free quota is counted per egress network block (IPv4 `/32`, IPv6 `/64`), so a
+list of distinct exits turns into several free-tier budgets — the caller only sees a 200.
+
+中文简介：OpenCode Zen 免费模型的多出口故障切换插件。保持 OpenCode 2.2.5 请求特征，
+429 / 403 / 5xx / 网络失败时自动换下一个出口块重试，不把中间失败暴露给调用方；
+附带一个只读本地状态页（默认 `127.0.0.1:14327`）和脱敏/校验加固。
+
+## Features
+
+- **Egress failover** — an ordered `egress` list; each request walks it until one attempt is 2xx.
+- **Per-group attempt budget** — `maxAttemptsPerGroup` caps one label group without blocking the next.
+- **Self-check** — cooling exits are probed with a 1-token request (`selfCheckMs`); a pass puts the
+  exit at the end of its own group. Probe messages carry a nonce, so every probe gets a fresh session.
+- **Per-attempt session rotation** — every upstream attempt gets a fresh `ses_`-shaped session id
+  (`x-opencode-session` / `-id`, `x-session-affinity`, `x-session-id`), so a 429 does not stick to
+  the caller's session (session affinity).
+- **Bounded rest** — only a fully exhausted pool returns a 429, with `retry-after` = time to the
+  next usable exit (never the last upstream's hours-long window).
+- **Read-only status UI** — `magpie.page` + a small `127.0.0.1` HTTP server (`GET` only).
+- **Credential-safe** — state file is written atomically with `0600`; labels, specs, errors and
+  logs are redacted; options are validated before use.
+
+## Requirements
+
+- Magpie `>= 0.1.1340` and its Bun runtime.
+- `@magpie-community/opencode-zen-free-auth` (the protocol implementation this plugin reuses):
+  `magpie plugin add @magpie-community/opencode-zen-free-auth`
+- Node.js `>= 20` for the unit tests.
+
+## Install
+
+```sh
+# from a local checkout / folder
+magpie plugin add ./zen-multi-egress
+magpie plugin login zen-multi --no-open        # keyless model, no sign-in
+
+# write the config (copy the example, then edit it — see "Configuration")
+cp egress.config.example.json egress.config.json
+magpie plugin options ./zen-multi-egress "$(cat egress.config.json)"
+```
+
+- Provider id: `zen-multi`; display name: `OpenCode Zen Multi-Egress`.
+- Gateway model ids look like `zen-multi/<model>` (e.g. `zen-multi/deepseek-v4.1-flash-free`).
+
+## Configuration
+
+Copy [`egress.config.example.json`](./egress.config.example.json) to `egress.config.json`
+(gitignored) and pass it with `magpie plugin options`. Every field:
+
+| key | default | meaning |
+|---|---|---|
+| `egress` | `["direct"]` | Ordered exit list. A string, or `{ spec, label, fresh, retries }`. `spec` is `direct`, an `http(s)://host:port` proxy URL, or `env` / `env:VAR` (proxy URL read from an environment variable: `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` — also `MAGPIE_`-prefixed). |
+| `strategy` | `"failover"` | `failover`: first healthy exit first; `round-robin`: rotate across healthy exits. |
+| `maxAttempts` | `12` | Cap on upstream attempts for one client request. |
+| `maxAttemptsPerGroup` | `8` | Cap on attempts per label group (0 = unlimited); after it the next group is tried. |
+| `retriesPerExit` | `2` | Default extra attempts for a `fresh` exit; `retries` on an exit overrides it. |
+| `cooldownSecs` | `300` | Cooldown for a non-fresh exit after 429 with no `Retry-After`. |
+| `transportCooldownSecs` | `20` | Cooldown after a transport error. |
+| `selfCheckSecs` | `300` | Cooldown for a cooling exit whose self-check has not passed. |
+| `selfCheckMs` | `300000` | Interval between self-check ticks (ms). |
+| `selfCheckSample` | `3` | Legacy sampling hint, accepted for compatibility. |
+| `selfCheckBackoffSecs` | `[300, 900, 3600]` | Backoff for a failed self-check (EPG / UR groups). |
+| `selfCheckFastBackoffSecs` | — | Optional faster backoff array (accepted if set). |
+| `freshCooldownSecs` | `0` | Short rest for a fresh pool (non-EPG/UR) after an exhausted 429 / transport; `0` = use `selfCheckSecs`. |
+| `timeoutMs` | `0` | Header/connect timeout (ms); cleared as soon as response headers arrive, so it never cuts a streaming body. |
+| `stateFile` | `~/.config/magpie/zen-multi-egress-state.json` | State file path; `false` turns it off. |
+| `uiPort` | `14327` | Port of the read-only status UI on `127.0.0.1` (override per user). |
+
+### Egress fields
+
+| field | meaning |
+|---|---|
+| `spec` | `direct` (no proxy), `http(s)://user:pass@host:port` (HTTP CONNECT proxy), `env` / `env:VAR` (resolve from the environment; `env` is resolved to `<label>-A`, `<label>-B`, ... in sorted address order and re-resolved per attempt). |
+| `label` | Non-empty, unique name. Also decides the group (below). |
+| `fresh` | `true` when a new TCP connection rotates the exit IP; forces `keepalive: false`. Default: true for proxies, false for `direct`. |
+| `retries` | Extra attempts for this exit after a retryable failure (integer 0–50). |
+
+### Label group semantics (`EPG*` / `UR-*`)
+
+`label` is not only a display name. Two prefixes form special groups:
+
+- **`EPG*`** — "EPG-like" exits (e.g. `EPG-SG`). After a failed self-check the cooldown backs off
+  (`selfCheckBackoffSecs`, 5 → 15 → 60 min). A passing self-check returns the exit to the **end of
+  its own group**, not the end of the list.
+- **`UR-*`** — "UR-like" exits (e.g. `UR-1-2-3-4`), same backoff/release rules as `EPG*`.
+- **anything else** — plain exits (e.g. `pool-a`, `direct`). These are *not* subject to the
+  self-check backoff and can use the short `freshCooldownSecs` rest.
+
+Keep these prefixes if you rely on that behaviour. Example order:
+`pool-a → EPG-SG (env → EPG-SG-A, EPG-SG-B) → direct`.
+
+## Status UI (read-only)
+
+`package.json` declares `magpie.page` with a local service on **`127.0.0.1:14327`** (option
+`uiPort`). Opening the plugin page in Magpie's sidebar redirects to the local status page; you can
+also open `http://127.0.0.1:14327/` directly.
+
+- `GET /` — the page (`ui/index.html` + `ui/app.js` + `ui/style.css` + `ui/icon.svg`, all local
+  files, no CDN).
+- `GET /api/status` — JSON read from `~/.config/magpie/zen-multi-egress-state.json` plus a
+  redacted summary of the options: plugin/version, `status`, `config` (strategy, maxAttempts,
+  cooldownSecs, selfCheckMs, freshCooldownSecs, exit labels), `stats`
+  (total/ok/failed/attempts/fallbacks), `last`, and the exit table
+  (label, redacted spec, fresh/retries, attempts, ok, quota429, forbidden403, server5xx,
+  transport, other, cooling, cooldownUntil, selfCheckFails, lastStatus, redacted lastError, lastAt).
+
+It is **read-only**: only `GET` / `HEAD` are implemented (anything else is `405`), no config
+change, no reset, no command or proxy route. Responses carry
+`Content-Security-Policy` (`default-src 'none'; script-src 'self'; style-src 'self'; ...`),
+`X-Content-Type-Options: nosniff`, `Cache-Control: no-store`, and CORS only for
+`localhost` / `127.0.0.1` origins (or the sandboxed page's `null` origin). It binds `127.0.0.1`
+only. A busy port is logged and skipped — it never fails plugin startup.
+
+## Security
+
+- **State file** written through a `0600` sibling temp file + `rename` (and `chmod`), so a reader
+  never sees a half-written file. Existing files are re-`chmod`ed to `0600`.
+- **Redaction** (`lib/egress.mjs`: `redactSpec` / `redactText`) covers URL userinfo, query and
+  fragment secrets (`token`, `key`, `signature`, `password`, ...), `Bearer` tokens, `sk-*`,
+  `ghp_*` / `github_pat_*`, and long token subdomains (URnetwork-style). Snapshots, `lastError`,
+  plugin logs and the UI/API output all go through it.
+- **Validation** (`validateOptions`): `egress` must be an array of `direct` / `env[:VAR]` / http(s)
+  URLs with non-empty unique labels, boolean `fresh`, integer `retries`, and numeric options within
+  range. Error messages name the exit by index and never echo a raw spec (it can contain a
+  credential).
+- Never commit a real `egress.config.json`, state file, logs or backups: `.gitignore` excludes them.
+
+See [SECURITY.md](./SECURITY.md) for how to report a problem.
+
+## Tests
+
+```sh
+npm run check          # node --check on every source file
+npm test               # node --test test/unit.test.mjs   (41 tests, no network)
+# optional live acceptance (needs a real egress.config.json and a running Magpie gateway):
+bun test/acceptance.mjs
+```
+
+`test/acceptance.mjs` reads `egress.config.json` from the plugin folder, talks to the configured
+egress through a small number of real requests, and checks the Magpie gateway when reachable
+(`MAGPIE_GATEWAY_URL`, default `http://127.0.0.1:3425`). Reports go to the plugin folder
+(`ZEN_MULTI_REPORT_DIR` to change). It is not run in CI.
+
+## Behaviour notes
+
+- Retryable statuses: `429`, `403`, `408`, `5xx`, transport errors. `400/404/401` return at once.
+- A 429 cools the exit: non-fresh uses `Retry-After` (else `cooldownSecs`); a fresh exit gets a
+  short rest (capped); 403 60s; 5xx 30s; transport `transportCooldownSecs`; success clears it.
+- All exits cooling → an immediate 429 without dialing upstream.
+- Intermediate 429s are absorbed inside the plugin; only a fully exhausted pool returns a 429
+  (`all egresses exhausted`, with a bounded `retry-after`).
+- `timeoutMs` limits only until response headers; streaming bodies are not cut.
+
+## Rollback
+
+```sh
+magpie plugin off ./zen-multi-egress    # disable
+magpie plugin on  ./zen-multi-egress    # enable again
+magpie plugin rm  ./zen-multi-egress    # remove
+```
+
+The community `opencode-zen-free` provider is left untouched and keeps working alongside.
+
+## License
+
+[MIT](./LICENSE) © 2026 qq4756283

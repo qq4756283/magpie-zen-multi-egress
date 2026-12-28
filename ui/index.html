@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OpenCode Zen Multi-Egress — Status</title>
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main>
+  <header>
+    <img src="icon.svg" alt="" width="30" height="30">
+    <h1>OpenCode Zen Multi-Egress</h1>
+    <span id="status" class="badge">loading…</span>
+    <span class="spacer"></span>
+    <button id="refresh" type="button">Refresh</button>
+  </header>
+
+  <p class="sub">Read-only status: egress health, statistics, cooldowns, self-check and config summary. No changes can be made from this page.</p>
+
+  <section>
+    <h2>Config</h2>
+    <div id="config" class="grid"></div>
+  </section>
+
+  <section>
+    <h2>Statistics</h2>
+    <div id="stats" class="grid"></div>
+  </section>
+
+  <section>
+    <h2>Exits</h2>
+    <div class="table-wrap">
+      <table id="exits">
+        <thead>
+          <tr>
+            <th>label</th><th>spec</th><th>fresh</th><th>retries</th><th>attempts</th><th>ok</th>
+            <th>quota429</th><th>403</th><th>5xx</th><th>transport</th><th>other</th>
+            <th>cooling</th><th>cooldownUntil</th><th>selfCheckFails</th>
+            <th>lastStatus</th><th>lastError</th><th>lastAt</th>
+          </tr>
+        </thead>
+        <tbody id="exits-body"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <footer>
+    <span id="generated"></span>
+    <span id="statefile"></span>
+  </footer>
+</main>
+<script src="app.js"></script>
+</body>
+</html>
