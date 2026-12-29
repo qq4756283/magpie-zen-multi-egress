@@ -35,5 +35,5 @@ Keep them out of issues, pull requests and attachments.
 
 | version | supported |
 |---|---|
-| 0.2.x | yes |
-| < 0.2 | no |
+| 0.3.x | yes |
+| < 0.3 | no |

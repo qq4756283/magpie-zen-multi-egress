@@ -42,6 +42,8 @@ function sanitizeExit(e = {}) {
     attempts: num(e.attempts),
     ok: num(e.ok),
     quota429: num(e.quota429),
+    quota429Streak: num(e.quota429Streak),
+    lastOkAt: e.lastOkAt ?? null,
     forbidden403: num(e.forbidden403),
     server5xx: num(e.server5xx),
     transport: num(e.transport),
@@ -49,6 +51,7 @@ function sanitizeExit(e = {}) {
     cooling: !!e.cooling,
     cooldownUntil: e.cooldownUntil ?? null,
     selfCheckFails: num(e.selfCheckFails),
+    nextSelfCheckAt: e.nextSelfCheckAt ?? null,
     lastStatus: e.lastStatus ?? null,
     lastError: e.lastError == null ? null : redactText(String(e.lastError)),
     lastAt: e.lastAt ?? null,
@@ -85,6 +88,9 @@ export function buildStatus({ statePath = null, options = {}, now = Date.now() }
       selfCheckMs: cfg.selfCheckMs ?? null,
       selfCheckSecs: cfg.selfCheckSecs ?? null,
       freshCooldownSecs: cfg.freshCooldownSecs ?? null,
+      quotaRetryThresholdSecs: cfg.quotaRetryThresholdSecs ?? null,
+      quotaRetryBudgetMs: cfg.quotaRetryBudgetMs ?? null,
+      zenToolAliasing: cfg.zenToolAliasing ?? null,
       timeoutMs: cfg.timeoutMs ?? null,
       exits: egress.map((raw) => {
         const e = raw && typeof raw === "object" ? raw : { spec: raw };
@@ -113,6 +119,8 @@ export function buildStatus({ statePath = null, options = {}, now = Date.now() }
           status: state.last.status ?? null,
           fallback: !!state.last.fallback,
           exits: Array.isArray(state.last.exits) ? state.last.exits.map((x) => redactText(String(x))) : [],
+          waitedMs: num(state.last.waitedMs),
+          waits: num(state.last.waits),
           error: state.last.error == null ? null : redactText(String(state.last.error)),
         }
       : null,

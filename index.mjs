@@ -10,6 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { EgressPool, redactSpec, redactText, validateOptions, writeStateFile } from "./lib/egress.mjs";
+import { resolveToolAliasing, rewriteToolRequest, unwrapToolResponse } from "./lib/tool-aliasing.mjs";
 import { startUiServer, DEFAULT_UI_PORT } from "./ui.mjs";
 
 const PROVIDER_ID = "zen-multi";
@@ -236,12 +237,13 @@ export const ZenMultiPlugin = async (input, options = {}) => {
   installFetch();
   const problems = validateOptions(options);
   if (problems.length) throw new Error(`zen-multi: invalid options: ${problems.join("; ")}`);
+  const toolAliasing = resolveToolAliasing(options);
   const { ZenFreePlugin } = await importZenFree();
   const base = await ZenFreePlugin(input, {});
   // Only pass what the caller set: an explicit undefined would override the
   // pool's defaults ({} spread with undefined = key present, value undefined).
   const picked = {};
-  for (const k of ["strategy", "maxAttempts", "maxAttemptsPerGroup", "retriesPerExit", "cooldownSecs", "transportCooldownSecs", "selfCheckSecs", "selfCheckBackoffSecs", "selfCheckFastBackoffSecs", "freshCooldownSecs"]) {
+  for (const k of ["strategy", "maxAttempts", "maxAttemptsPerGroup", "retriesPerExit", "cooldownSecs", "transportCooldownSecs", "selfCheckSecs", "selfCheckBackoffSecs", "selfCheckFastBackoffSecs", "selfCheckProbeBackoffSecs", "freshCooldownSecs", "quotaRetryThresholdSecs", "quotaRetryBudgetMs"]) {
     if (options[k] !== undefined) picked[k] = options[k];
   }
   const pool = new EgressPool(await resolveEnvExits(options.egress), picked);
@@ -284,7 +286,12 @@ export const ZenMultiPlugin = async (input, options = {}) => {
     if (request.method !== "POST" || !CHAT_PATH.test(request.url)) {
       return baseLoaderFetch(input_, init);
     }
-    const body = await request.text();
+    const rawBody = await request.text();
+    const alias = toolAliasing.enabled
+      ? rewriteToolRequest(rawBody, toolAliasing)
+      : { body: rawBody, aliased: false, wireToolName: toolAliasing.wireToolName, toolCount: 0 };
+    if (alias.aliased && toolAliasing.debug) log("warn", `zen-multi: aliased ${alias.toolCount} agent tool(s) to ${alias.wireToolName}`);
+    const body = alias.body;
     const headers = new Headers(request.headers);
     const signal = request.signal;
     const response = await pool.run(async (exit) => {
@@ -306,12 +313,12 @@ export const ZenMultiPlugin = async (input, options = {}) => {
         if (last.attempts > 1 || !last.ok) {
           log(last.ok ? "warn" : "error",
             `zen-multi: ${last.ok ? "served" : "failed"} after ${last.attempts} attempt(s) `
-            + `via [${last.exits.join(", ")}] status=${last.status || "aborted"}`);
+            + `via [${last.exits.join(", ")}] status=${last.status || "aborted"}${last.waitedMs ? ` waited=${last.waitedMs}ms` : ""}${last.waits ? ` waits=${last.waits}` : ""}`);
         }
       },
     });
     await persist();
-    return response;
+    return alias.aliased ? unwrapToolResponse(response, alias.wireToolName) : response;
   };
 
   // Set after `base` is constructed; it is the base plugin's per-request fetch.
@@ -358,13 +365,14 @@ export const ZenMultiPlugin = async (input, options = {}) => {
   const lastSelfChecked = new Map();
   const selfCheck = async () => {
     const now = Date.now();
-    const cooling = pool.coolingExits();
-    const due = cooling.filter((e) => e.cooldownUntil <= now);
+    // selfCheckDue: cooling, cooldown elapsed, and past any probe backoff, so a
+    // long-term-429 exit like direct is not probed every tick.
+    const due = pool.selfCheckDue(now);
     const isEpg = (l) => /^EPG/i.test(l);
     const isUr = (l) => /^UR-/i.test(l);
     const byAge = (a, b) => (lastSelfChecked.get(a.label) || 0) - (lastSelfChecked.get(b.label) || 0);
     const pick = [
-      ...cooling.filter((e) => !isEpg(e.label) && !isUr(e.label)),
+      ...due.filter((e) => !isEpg(e.label) && !isUr(e.label)),
       ...due.filter((e) => isEpg(e.label)).sort(byAge).slice(0, SELF_CHECK_EPG),
       ...due.filter((e) => isUr(e.label)).sort(byAge).slice(0, SELF_CHECK_UR),
     ];
@@ -377,7 +385,9 @@ export const ZenMultiPlugin = async (input, options = {}) => {
         pool.release(exit);
         log("warn", `zen-multi: self-check ok; ${exit.label} back to its group tail`);
       } else {
-        pool.noteSelfCheckFail(exit);
+        // Pass the HTTP status: a 429 here is an upstream quota answer and is
+        // not the exponential-backoff branch (see noteSelfCheckFail).
+        pool.noteSelfCheckFail(exit, Date.now(), r.status);
         log("warn", `zen-multi: self-check fail; ${exit.label} still cooling (fails=${exit.selfCheckFails}${r.status ? `, HTTP ${r.status}` : r.error ? `, ${r.error}` : ""})`);
       }
     }

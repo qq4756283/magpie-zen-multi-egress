@@ -19,11 +19,20 @@ list of distinct exits turns into several free-tier budgets — the caller only 
 - **Per-group attempt budget** — `maxAttemptsPerGroup` caps one label group without blocking the next.
 - **Self-check** — cooling exits are probed with a 1-token request (`selfCheckMs`); a pass puts the
   exit at the end of its own group. Probe messages carry a nonce, so every probe gets a fresh session.
+  A self-check HTTP 429 is an upstream quota answer, not a dead exit: an EPG/UR exit keeps a flat
+  `selfCheckSecs` cooldown (never the `selfCheckBackoffSecs` exponential) and a 200 releases it at
+  once. Long-term-429 plain exits are probe-throttled by `selfCheckProbeBackoffSecs`.
 - **Per-attempt session rotation** — every upstream attempt gets a fresh `ses_`-shaped session id
   (`x-opencode-session` / `-id`, `x-session-affinity`, `x-session-id`), so a 429 does not stick to
   the caller's session (session affinity).
 - **Bounded rest** — only a fully exhausted pool returns a 429, with `retry-after` = time to the
   next usable exit (never the last upstream's hours-long window).
+- **Bounded quota wait** — when every exit is already cooling at request entry, or a round ends
+  with only quota 429s, and a fresh rotating pool is cooling for at most
+  `quotaRetryThresholdSecs` (default 45s) inside `quotaRetryBudgetMs` (default 120000ms), the
+  same request waits out that short cooldown and retries the pool. Several such waits are
+  allowed inside the budget (abortable with the request signal); fixed exits with a quota-429
+  streak are deweighted so the wait goes to the fresh pool.
 - **Read-only status UI** — `magpie.page` + a small `127.0.0.1` HTTP server (`GET` only).
 - **Credential-safe** — state file is written atomically with `0600`; labels, specs, errors and
   logs are redacted; options are validated before use.
@@ -67,12 +76,40 @@ Copy [`egress.config.example.json`](./egress.config.example.json) to `egress.con
 | `selfCheckSecs` | `300` | Cooldown for a cooling exit whose self-check has not passed. |
 | `selfCheckMs` | `300000` | Interval between self-check ticks (ms). |
 | `selfCheckSample` | `3` | Legacy sampling hint, accepted for compatibility. |
-| `selfCheckBackoffSecs` | `[300, 900, 3600]` | Backoff for a failed self-check (EPG / UR groups). |
+| `selfCheckBackoffSecs` | `[300, 900, 3600]` | Backoff for a failed self-check (EPG / UR groups) when the probe is not an HTTP 429. |
+| `selfCheckProbeBackoffSecs` | `[300, 600, 1200, 3600]` | Probe backoff for other exits (e.g. `direct`) that keep failing self-check; grows with the failure count. |
 | `selfCheckFastBackoffSecs` | — | Optional faster backoff array (accepted if set). |
 | `freshCooldownSecs` | `0` | Short rest for a fresh pool (non-EPG/UR) after an exhausted 429 / transport; `0` = use `selfCheckSecs`. |
+| `quotaRetryThresholdSecs` | `45` | Bounded quota wait: a fresh rotating pool (non-EPG/UR) cooling for at most this many seconds is waited out in the same request (at entry while every exit is cooling, or after a round of only quota 429s) and retried. `0` disables the wait. |
+| `quotaRetryBudgetMs` | `120000` | Whole-request wall-clock budget from the start: bounded waits only run while their cooldowns fit inside it; several short cooldown cycles may be waited through. |
 | `timeoutMs` | `0` | Header/connect timeout (ms); cleared as soon as response headers arrive, so it never cuts a streaming body. |
 | `stateFile` | `~/.config/magpie/zen-multi-egress-state.json` | State file path; `false` turns it off. |
 | `uiPort` | `14327` | Port of the read-only status UI on `127.0.0.1` (override per user). |
+| `zenToolAliasing` | `{ enabled: true, wireToolName: "execute", debug: false }` | Collapse the agent's tools into one OpenCode-shaped `execute` tool before the base plugin sees them (Zen's free tier 429s any non-OpenCode tool name); see "Tool-name aliasing". `wireToolName` must be one of OpenCode's own names except `edit` / `read` (those two trip the base plugin's `REFUSED_WITH_PARAMETERS` rename to `fn_<hash>`). `debug` logs one line per aliased request (off by default). |
+
+### Tool-name aliasing (`zenToolAliasing`)
+
+Zen's free tier only serves OpenCode's own tool names (`edit, glob, grep, question, read, shell,
+skill, subagent, webfetch, websearch, write, execute`). Any other tool name — including the
+`fn_<sha256前12位>` the base plugin makes of them, and DSH's `edit` / `read` parameter shapes —
+gets `429 FreeUsageLimitError`.
+
+With `zenToolAliasing.enabled` (default), every chat-completions request that carries `tools` is
+rewritten before the base plugin sees it:
+
+- `tools` becomes a single function named `execute` (parameter `{ tool: enum(<all agent tool
+  names>), arguments: object }`), its description listing every agent tool's name, description
+  and parameter schema. The base plugin's own 5 `Not available` core placeholders (`edit, glob,
+  grep, read, shell`) are added beside it, all OpenCode names.
+- historical `assistant.tool_calls` (and `tool_choice` / `function_call`) are wrapped as
+  `execute { tool: <original name>, arguments: <original arguments> }`; `tool_call_id` and the
+  `tool` result messages are untouched.
+- the upstream response is unwrapped: each `execute` call becomes the agent's original name and
+  arguments, in JSON and in SSE (`data:` events, including fragments split across chunks).
+  Tool-call-free responses, non-2xx responses and errors pass through untouched.
+- requests without `tools` are not rewritten (no behavioural change).
+
+`debug: true` logs `zen-multi: aliased N agent tool(s) to execute` per request; off by default.
 
 ### Egress fields
 
@@ -88,11 +125,13 @@ Copy [`egress.config.example.json`](./egress.config.example.json) to `egress.con
 `label` is not only a display name. Two prefixes form special groups:
 
 - **`EPG*`** — "EPG-like" exits (e.g. `EPG-SG`). After a failed self-check the cooldown backs off
-  (`selfCheckBackoffSecs`, 5 → 15 → 60 min). A passing self-check returns the exit to the **end of
-  its own group**, not the end of the list.
+  (`selfCheckBackoffSecs`, 5 → 15 → 60 min) — unless the probe was an HTTP 429, which is an upstream
+  quota answer: then the cooldown stays flat at `selfCheckSecs`. A passing self-check returns the
+  exit to the **end of its own group**, not the end of the list.
 - **`UR-*`** — "UR-like" exits (e.g. `UR-1-2-3-4`), same backoff/release rules as `EPG*`.
 - **anything else** — plain exits (e.g. `pool-a`, `direct`). These are *not* subject to the
-  self-check backoff and can use the short `freshCooldownSecs` rest.
+  self-check backoff and can use the short `freshCooldownSecs` rest; a persistent failure is
+  probe-throttled by `selfCheckProbeBackoffSecs` instead of being probed on every tick.
 
 Keep these prefixes if you rely on that behaviour. Example order:
 `pool-a → EPG-SG (env → EPG-SG-A, EPG-SG-B) → direct`.
@@ -107,10 +146,12 @@ also open `http://127.0.0.1:14327/` directly.
   files, no CDN).
 - `GET /api/status` — JSON read from `~/.config/magpie/zen-multi-egress-state.json` plus a
   redacted summary of the options: plugin/version, `status`, `config` (strategy, maxAttempts,
-  cooldownSecs, selfCheckMs, freshCooldownSecs, exit labels), `stats`
-  (total/ok/failed/attempts/fallbacks), `last`, and the exit table
-  (label, redacted spec, fresh/retries, attempts, ok, quota429, forbidden403, server5xx,
-  transport, other, cooling, cooldownUntil, selfCheckFails, lastStatus, redacted lastError, lastAt).
+  cooldownSecs, selfCheckMs, freshCooldownSecs, quotaRetryThresholdSecs, quotaRetryBudgetMs,
+  exit labels), `stats` (total/ok/failed/attempts/fallbacks), `last`
+  (status/ms/attempts/exits/waitedMs/waits), and the exit table
+  (label, redacted spec, fresh/retries, attempts, ok, quota429, quota429Streak, lastOkAt,
+  forbidden403, server5xx, transport, other, cooling, cooldownUntil, selfCheckFails, lastStatus,
+  redacted lastError, lastAt).
 
 It is **read-only**: only `GET` / `HEAD` are implemented (anything else is `405`), no config
 change, no reset, no command or proxy route. Responses carry
@@ -139,7 +180,7 @@ See [SECURITY.md](./SECURITY.md) for how to report a problem.
 
 ```sh
 npm run check          # node --check on every source file
-npm test               # node --test test/unit.test.mjs   (41 tests, no network)
+npm test               # node --test test/unit.test.mjs   (66 tests, no network)
 # optional live acceptance (needs a real egress.config.json and a running Magpie gateway):
 bun test/acceptance.mjs
 ```
@@ -154,7 +195,14 @@ egress through a small number of real requests, and checks the Magpie gateway wh
 - Retryable statuses: `429`, `403`, `408`, `5xx`, transport errors. `400/404/401` return at once.
 - A 429 cools the exit: non-fresh uses `Retry-After` (else `cooldownSecs`); a fresh exit gets a
   short rest (capped); 403 60s; 5xx 30s; transport `transportCooldownSecs`; success clears it.
-- All exits cooling → an immediate 429 without dialing upstream.
+- All exits cooling → if a fresh rotating pool's cooldown fits `quotaRetryThresholdSecs` and
+  `quotaRetryBudgetMs`, wait for it and retry; otherwise an immediate 429 without dialing upstream.
+- A round of only quota 429s with a fresh rotating pool cooling ≤ `quotaRetryThresholdSecs` → wait
+  out that short cooldown (inside `quotaRetryBudgetMs`) and retry; several short cycles may be
+  waited through until success or budget exhaustion, and the wait aborts with the request signal.
+  If nothing fits the threshold/budget the original 429 (with its correct `retry-after`) is
+  returned at once. A fixed exit with `quota429Streak >= 2` and no served success is deweighted
+  to one attempt.
 - Intermediate 429s are absorbed inside the plugin; only a fully exhausted pool returns a 429
   (`all egresses exhausted`, with a bounded `retry-after`).
 - `timeoutMs` limits only until response headers; streaming bodies are not cut.

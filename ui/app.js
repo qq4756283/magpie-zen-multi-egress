@@ -35,17 +35,25 @@
       ["strategy", cfg.strategy], ["maxAttempts", cfg.maxAttempts], ["maxAttemptsPerGroup", cfg.maxAttemptsPerGroup],
       ["cooldownSecs", cfg.cooldownSecs], ["selfCheckMs", cfg.selfCheckMs], ["selfCheckSecs", cfg.selfCheckSecs],
       ["freshCooldownSecs", cfg.freshCooldownSecs], ["timeoutMs", cfg.timeoutMs],
+      ["quotaRetryThresholdSecs", cfg.quotaRetryThresholdSecs], ["quotaRetryBudgetMs", cfg.quotaRetryBudgetMs],
+      ["zenToolAliasing", cfg.zenToolAliasing ? JSON.stringify(cfg.zenToolAliasing) : null],
     ];
     for (const [k, v] of items) box.append(card(k, v));
     const labels = (cfg.exits || []).map((e) => `${e.label}${e.fresh === undefined ? "" : ` (fresh=${e.fresh}, retries=${e.retries ?? "—"})`}`);
     box.append(card("exit labels", labels.length ? labels.join(" → ") : "—"));
   }
 
-  function renderStats(stats) {
+  function renderStats(stats, last) {
     const box = $("stats");
     box.replaceChildren();
     if (!stats) { box.append(card("state", "no state file yet")); return; }
     for (const k of ["total", "ok", "failed", "attempts", "fallbacks"]) box.append(card(k, stats[k]));
+    if (last) {
+      for (const [k, v] of [["last status", last.status], ["last ms", last.ms], ["last attempts", last.attempts],
+        ["last waitedMs", last.waitedMs], ["last waits", last.waits], ["last exits", (last.exits || []).join(" → ")]]) {
+        box.append(card(k, v));
+      }
+    }
   }
 
   function renderExits(exits) {
@@ -76,7 +84,7 @@
     $("status").textContent = data.status;
     $("status").className = "badge " + (data.status === "ok" ? "ok" : data.status === "degraded" ? "bad" : "none");
     renderConfig(data.config || {});
-    renderStats(data.stats);
+    renderStats(data.stats, data.last);
     renderExits(data.exits || []);
     $("generated").textContent = `generated ${time(data.generatedAt)} · v${data.plugin?.version ?? "?"} · ${data.readOnly ? "read-only" : ""}`;
     $("statefile").textContent = data.state?.file ? `state: ${data.state.file}${data.state.available ? "" : " (missing)"}` : "state: disabled";

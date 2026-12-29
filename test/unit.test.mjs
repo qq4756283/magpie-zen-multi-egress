@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { EgressPool, normalizeExits, redactSpec, redactText, validateOptions, writeStateFile } from "../lib/egress.mjs";
+import { EgressPool, OPENCODE_TOOLS, normalizeExits, redactSpec, redactText, validateOptions, writeStateFile } from "../lib/egress.mjs";
+import { DEFAULT_TOOL_ALIASING, resolveToolAliasing, rewriteToolRequest, unwrapToolResponse } from "../lib/tool-aliasing.mjs";
 import { fetchWithHeaderTimeout, resolveEnvExits, envExitProxy, selfCheckBody, attemptSessionID, attemptSessionHeaders } from "../index.mjs";
 import { startUiServer } from "../ui.mjs";
 
@@ -325,6 +326,113 @@ test("per-group budget skips the rest of a dead group and jumps to the next grou
     "after the UR group budget (2) the rest of UR is skipped and the next group is tried");
 });
 
+test("self-check 429 is a quota answer: cooldown stays at selfCheckSecs and never grows", () => {
+  const pool = new EgressPool([{ spec: "http://e1:1", label: "EPG-SG-A", fresh: true, retries: 1 }], { selfCheckSecs: 300, cooldownSecs: 300 });
+  const exit = pool.exits[0];
+  const t = 1_000_000;
+  pool.cool(exit, 300, t);
+  assert.equal(exit.cooling, true);
+  for (let i = 1; i <= 6; i++) {
+    const now = t + i * 60_000;
+    pool.noteSelfCheckFail(exit, now, 429);
+    assert.equal(exit.selfCheckFails, i);
+    const left = exit.cooldownUntil - now;
+    assert.ok(left <= 300_000, `quota 429 cooldown must stay <= selfCheckSecs, got ${left}ms`);
+    assert.equal(left, 300_000, "flat, not exponential: no growth with selfCheckFails");
+  }
+  assert.ok(exit.cooldownUntil - t <= 300_000 + 6 * 60_000);
+  pool.release(exit);
+  assert.equal(exit.cooling, false);
+  assert.equal(exit.selfCheckFails, 0);
+  assert.ok(pool.ordered(t + 7 * 60_000).some((e) => e.label === "EPG-SG-A"), "a 200 self-check releases it for the next request");
+});
+
+test("self-check non-429 failure keeps the exponential backoff for EPG/UR", () => {
+  const pool = new EgressPool([{ spec: "http://e1:1", label: "EPG-SG-A", fresh: true, retries: 1 }], { selfCheckSecs: 300, selfCheckBackoffSecs: [300, 900, 3600] });
+  const exit = pool.exits[0];
+  const t = 1_000_000;
+  pool.cool(exit, 300, t);
+  pool.noteSelfCheckFail(exit, t, 503);
+  assert.ok(exit.cooldownUntil - t >= 900_000, "a 5xx still grows to the 15 min rung");
+  pool.noteSelfCheckFail(exit, t, 503);
+  assert.ok(exit.cooldownUntil - t >= 3_600_000, "and then to the 60 min rung");
+});
+
+test("a long-term 429 exit is not probed every self-check tick (probe backoff grows)", () => {
+  const pool = new EgressPool(["direct"], { selfCheckSecs: 300, selfCheckProbeBackoffSecs: [300, 600, 1200, 3600] });
+  const exit = pool.exits[0];
+  const t = 1_000_000;
+  pool.cool(exit, 300, t);
+  assert.deepEqual(pool.selfCheckDue(t + 60_000), [], "still in the 300s cooldown");
+  assert.deepEqual(pool.selfCheckDue(t + 300_000).map((e) => e.label), ["direct"]);
+
+  pool.noteSelfCheckFail(exit, t + 300_000, 429);
+  assert.equal(exit.selfCheckAt - (t + 300_000), 300_000, "first probe backoff = selfCheckSecs");
+  assert.deepEqual(pool.selfCheckDue(t + 360_000), [], "not probed on the next tick");
+  assert.deepEqual(pool.selfCheckDue(t + 600_000).map((e) => e.label), ["direct"]);
+
+  pool.noteSelfCheckFail(exit, t + 600_000, 429);
+  assert.equal(exit.selfCheckAt - (t + 600_000), 600_000, "backoff grows with the failure count");
+  assert.deepEqual(pool.selfCheckDue(t + 660_000), []);
+  assert.deepEqual(pool.selfCheckDue(t + 1_200_000).map((e) => e.label), ["direct"]);
+
+  // one hour of ticks: a bounded number of probes (it was one per 60s tick before the fix)
+  const p2 = new EgressPool(["direct"], { selfCheckSecs: 300, selfCheckProbeBackoffSecs: [300, 600, 1200, 3600] });
+  const e2 = p2.exits[0];
+  p2.cool(e2, 300, t);
+  let probes = 0;
+  for (let now = t; now <= t + 3_600_000; now += 60_000) {
+    if (p2.selfCheckDue(now).includes(e2)) { probes++; p2.noteSelfCheckFail(e2, now, 429); }
+  }
+  assert.ok(probes > 0 && probes <= 10, `probes in one hour: ${probes} (was 60)`);
+});
+
+test("failover budget: pool-a 429/transport reaches the EPG group by attempt 3", async () => {
+  const egress = [
+    { spec: "http://p:1", label: "pool-a", fresh: true, retries: 1 },
+    { spec: "http://e1:1", label: "EPG-SG-A", fresh: true, retries: 1 },
+    { spec: "http://e2:1", label: "EPG-SG-B", fresh: true, retries: 1 },
+    "direct",
+  ];
+  const opts = { maxAttempts: 16, maxAttemptsPerGroup: 8 };
+
+  const pool = new EgressPool(egress, opts);
+  const seen = [];
+  const res = await pool.run(async (exit) => { seen.push(exit.label); return exit.label === "pool-a" ? reply(429, { retryAfter: 60 }) : reply(200); });
+  assert.equal(res.status, 200);
+  assert.deepEqual(seen, ["pool-a", "pool-a", "EPG-SG-A"]);
+  assert.ok(seen.indexOf("EPG-SG-A") < 3, "EPG reached within 3 attempts (not after the old 5 on pool-a)");
+
+  const pool2 = new EgressPool(egress, opts);
+  const seen2 = [];
+  const res2 = await pool2.run(async (exit) => { seen2.push(exit.label); if (exit.label === "pool-a") throw new Error("connect ECONNRESET"); return reply(200); });
+  assert.equal(res2.status, 200);
+  assert.deepEqual(seen2, ["pool-a", "pool-a", "EPG-SG-A"]);
+
+  const pool3 = new EgressPool(egress, opts);
+  const seen3 = [];
+  const res3 = await pool3.run(async (exit) => { seen3.push(exit.label); return reply(200); });
+  assert.equal(res3.status, 200);
+  assert.deepEqual(seen3, ["pool-a"], "a healthy first pool-a attempt still returns directly");
+});
+
+test("quota recovery: an EPG quota-429 exit is usable again within selfCheckSecs + one tick", () => {
+  const pool = new EgressPool([{ spec: "http://e1:1", label: "EPG-SG-B", fresh: true, retries: 1 }], { selfCheckSecs: 300 });
+  const exit = pool.exits[0];
+  const t0 = 2_000_000;
+  pool.cool(exit, 300, t0);
+  const recoverAt = t0 + 3_600_000 + 17_000;
+  let releasedAt = null;
+  for (let t = t0; t <= recoverAt + 600_000; t += 60_000) {
+    if (!pool.selfCheckDue(t).includes(exit)) continue;
+    if (t < recoverAt) pool.noteSelfCheckFail(exit, t, 429);
+    else { pool.release(exit); releasedAt = t; break; }
+  }
+  assert.ok(releasedAt, "the exit was released after the quota came back");
+  assert.ok(releasedAt - recoverAt <= 300_000 + 60_000, `recovery took ${releasedAt - recoverAt}ms`);
+  assert.ok(exit.selfCheckFails <= 20, `only ${exit.selfCheckFails} quota failures, no exponential blow-up`);
+});
+
 test("self-check backoff grows 5 -> 15 -> 60 min and resets on release", () => {
   const pool = new EgressPool([{ spec: "http://a:1", label: "UR-1", fresh: false, retries: 0 }]);
   const exit = pool.exits[0];
@@ -362,7 +470,7 @@ test("self-check fail never extends the pool-a fresh cooldown beyond freshCooldo
 test("repeated self-check fails no longer lock the fresh pool: a request 30s later takes it again", async () => {
   const pool = new EgressPool(
     [{ spec: TRACE, label: "pool-a", fresh: true, retries: 1 }],
-    { freshCooldownSecs: 30 },
+    { freshCooldownSecs: 30, quotaRetryThresholdSecs: 0 },
   );
   const first = await pool.run(async () => reply(429, { retryAfter: 3600 }));
   assert.equal(first.status, 429);
@@ -414,7 +522,7 @@ test("attemptSessionHeaders overwrites all four session headers with one attempt
 });
 
 test("fresh pool short rest expires: the next request retries it without a self-check", async () => {
-  const pool = new EgressPool([{ spec: TRACE, fresh: true, retries: 1 }], { freshCooldownSecs: 30 });
+  const pool = new EgressPool([{ spec: TRACE, fresh: true, retries: 1 }], { freshCooldownSecs: 30, quotaRetryThresholdSecs: 0 });
   let calls = 0;
   const first = await pool.run(async () => { calls++; return reply(429, { retryAfter: 3600 }); });
   assert.equal(first.status, 429);
@@ -557,6 +665,7 @@ test("validateOptions accepts a sane config and reports bad egress/numeric value
     selfCheckMs: 60000,
     selfCheckSample: 3,
     selfCheckBackoffSecs: [300, 900, 3600],
+    selfCheckProbeBackoffSecs: [300, 600, 1200, 3600],
     freshCooldownSecs: 30,
     timeoutMs: 60000,
   };
@@ -570,12 +679,15 @@ test("validateOptions accepts a sane config and reports bad egress/numeric value
     maxAttempts: 0,
     freshCooldownSecs: -1,
     selfCheckBackoffSecs: [1, -2],
+    selfCheckProbeBackoffSecs: "not-an-array",
   });
   assert.ok(bad.length >= 5, `expected several problems: ${bad.join(" | ")}`);
   assert.ok(!bad.join(" ").includes("socks5://x:1"), "must not echo the raw spec");
   assert.match(bad.join(" "), /egress\[0\].*http\(s\) URL/);
   assert.match(bad.join(" "), /duplicate label/);
   assert.match(bad.join(" "), /strategy must be/);
+  assert.match(bad.join(" "), /selfCheckProbeBackoffSecs must be an array of numbers/);
+  assert.match(validateOptions({ selfCheckProbeBackoffSecs: [1, -2] }).join(" "), /selfCheckProbeBackoffSecs must be an array of numbers/);
 });
 
 test("writeStateFile writes atomically with 0600 permissions (also on an existing file)", async () => {
@@ -653,4 +765,520 @@ test("status UI: GET / plus /api/status, redacted payload, no write route, local
     await new Promise((r) => svc.server.close(r));
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("quotaRetryThresholdSecs/quotaRetryBudgetMs: defaults and validateOptions range", () => {
+  const pool = new EgressPool(["direct"]);
+  assert.equal(pool.options.quotaRetryThresholdSecs, 45);
+  assert.equal(pool.options.quotaRetryBudgetMs, 120000);
+  assert.deepEqual(validateOptions({ quotaRetryThresholdSecs: 45, quotaRetryBudgetMs: 120000 }), []);
+  assert.match(validateOptions({ quotaRetryThresholdSecs: -1 }).join(" "), /quotaRetryThresholdSecs must be a number in \[0, 3600\]/);
+  assert.match(validateOptions({ quotaRetryBudgetMs: 600001 }).join(" "), /quotaRetryBudgetMs must be a number in \[0, 600000\]/);
+});
+
+test("bounded quota wait: all 429, fresh pool cooling 30s -> wait -> retry -> 200", async () => {
+  const slept = [];
+  const pool = new EgressPool(
+    [{ spec: TRACE, label: "pool-a", fresh: true, retries: 1 }],
+    { freshCooldownSecs: 30, quotaRetryThresholdSecs: 45, quotaRetryBudgetMs: 60000, sleep: async (ms) => slept.push(ms) },
+  );
+  let calls = 0;
+  const res = await pool.run(async () => (++calls <= 2 ? reply(429, { retryAfter: 60 }) : reply(200)));
+  assert.equal(res.status, 200);
+  assert.equal(calls, 3, "2 first-round attempts + 1 wait-retry");
+  assert.equal(slept.length, 1);
+  assert.ok(slept[0] >= 29000 && slept[0] <= 30000, `waited for the cooldown, got ${slept[0]}ms`);
+  const s = pool.snapshot();
+  assert.equal(s.stats.attempts, 3);
+  assert.equal(s.stats.ok, 1);
+  assert.equal(s.last.waitedMs, slept[0]);
+  assert.equal(s.exits[0].ok, 1);
+  assert.equal(s.exits[0].cooling, false);
+});
+
+test("bounded quota wait boundaries: cooldown beyond threshold or no fresh exit -> no wait, immediate 429 with next-retry", async () => {
+  const slept = [];
+  const short = new EgressPool([{ spec: TRACE, label: "pool-a", fresh: true, retries: 0 }], {
+    freshCooldownSecs: 30, quotaRetryThresholdSecs: 5, quotaRetryBudgetMs: 60000, sleep: async (ms) => slept.push(ms),
+  });
+  const r1 = await short.run(async () => reply(429, { retryAfter: 60 }));
+  assert.equal(r1.status, 429);
+  assert.equal(slept.length, 0, "a 30s cooldown is beyond the 5s threshold: no wait");
+  const ra1 = Number(r1.headers.get("retry-after"));
+  assert.ok(ra1 >= 28 && ra1 <= 30, `retry-after ${ra1}`);
+  assert.match((await r1.json()).error.message, /all egresses exhausted/);
+
+  const direct = new EgressPool(["direct"], { quotaRetryThresholdSecs: 45, quotaRetryBudgetMs: 60000, sleep: async (ms) => slept.push(ms) });
+  const r2 = await direct.run(async () => reply(429, { retryAfter: 60 }));
+  assert.equal(r2.status, 429);
+  assert.equal(slept.length, 0, "no fresh exit: no wait");
+});
+
+test("bounded quota wait: a short budget is not waited; multi-round waits stop at the budget with 429", async () => {
+  const slept = [];
+  const noBudget = new EgressPool([{ spec: TRACE, label: "pool-a", fresh: true, retries: 1 }], {
+    freshCooldownSecs: 30, quotaRetryThresholdSecs: 45, quotaRetryBudgetMs: 1000, sleep: async (ms) => slept.push(ms),
+  });
+  let a = 0;
+  const r1 = await noBudget.run(async () => { a++; return reply(429, { retryAfter: 60 }); });
+  assert.equal(r1.status, 429);
+  assert.equal(a, 2);
+  assert.equal(slept.length, 0, "the 30s wait does not fit the 1s budget");
+
+  const realNow = Date.now;
+  let clock = 1_800_000_000_000;
+  Date.now = () => clock;
+  try {
+    const waited = [];
+    const p = new EgressPool([{ spec: TRACE, label: "pool-a", fresh: true, retries: 1 }], {
+      freshCooldownSecs: 30, quotaRetryThresholdSecs: 45, quotaRetryBudgetMs: 60000,
+      sleep: async (ms) => { waited.push(ms); clock += ms; },
+    });
+    let b = 0;
+    const r2 = await p.run(async () => { b++; return reply(429, { retryAfter: 60 }); });
+    assert.equal(r2.status, 429);
+    assert.equal(waited.length, 2, "two 30s waits fit the 60s budget, then it stops");
+    assert.equal(b, 4, "2 first-round attempts + 2 wait-retries");
+    const ra = Number(r2.headers.get("retry-after"));
+    assert.ok(ra >= 28 && ra <= 30, `retry-after ${ra}`);
+    assert.match((await r2.json()).error.message, /all egresses exhausted/);
+    assert.equal(p.snapshot().stats.attempts, 4);
+    assert.equal(p.snapshot().last.waits, 2);
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test("quota-429 deweight: a sticky fixed exit gets one attempt and the fresh pool gets the wait-retry", async () => {
+  const egress = [
+    { spec: "http://p:1", label: "pool-a", fresh: true, retries: 1 },
+    { spec: "http://e1:1", label: "EPG-SG-A", fresh: true, retries: 1 },
+    { spec: "http://e2:1", label: "EPG-SG-B", fresh: true, retries: 1 },
+    "direct",
+  ];
+  const slept = [];
+  const pool = new EgressPool(egress, {
+    freshCooldownSecs: 30, quotaRetryThresholdSecs: 45, quotaRetryBudgetMs: 60000,
+    maxAttempts: 16, maxAttemptsPerGroup: 8, sleep: async (ms) => slept.push(ms),
+  });
+  const ex = (l) => pool.exits.find((e) => e.label === l);
+  for (const [label, n] of [["EPG-SG-A", 6], ["EPG-SG-B", 6], ["direct", 3], ["pool-a", 4]]) ex(label).quota429Streak = n;
+  ex("pool-a").lastOkAt = Date.now() - 60_000;
+
+  const seen = [];
+  let pFresh = 0;
+  const res = await pool.run(async (exit) => {
+    seen.push(exit.label);
+    if (exit.label === "pool-a") { pFresh++; if (pFresh > 2) return reply(200); }
+    return reply(429, { retryAfter: 60 });
+  });
+  assert.equal(res.status, 200);
+  assert.deepEqual(seen, ["pool-a", "pool-a", "EPG-SG-A", "EPG-SG-B", "direct", "pool-a"]);
+  assert.equal(slept.length, 1, "the fresh pool is retried after the bounded wait");
+  assert.deepEqual(
+    Object.fromEntries(pool.exits.map((e) => [e.label, e.attempts])),
+    { "pool-a": 3, "EPG-SG-A": 1, "EPG-SG-B": 1, direct: 1 },
+    "sticky fixed exits are deweighted to one attempt",
+  );
+});
+
+test("05:06 shape: 7 attempts 22.8s all 429 -> deweight + bounded wait -> 200 within the 60s budget", async () => {
+  const realNow = Date.now;
+  let clock = 1_800_000_000_000;
+  Date.now = () => clock;
+  try {
+    const egress = [
+      { spec: "http://p:1", label: "pool-a", fresh: true, retries: 1 },
+      { spec: "http://e1:1", label: "EPG-SG-A", fresh: true, retries: 1 },
+      { spec: "http://e2:1", label: "EPG-SG-B", fresh: true, retries: 1 },
+      "direct",
+    ];
+    const slept = [];
+    const pool = new EgressPool(egress, {
+      freshCooldownSecs: 30, quotaRetryThresholdSecs: 45, quotaRetryBudgetMs: 60000,
+      maxAttempts: 16, maxAttemptsPerGroup: 8, sleep: async (ms) => { slept.push(ms); clock += ms; },
+    });
+    const ex = (l) => pool.exits.find((e) => e.label === l);
+    for (const [label, n] of [["EPG-SG-A", 6], ["EPG-SG-B", 6], ["direct", 3], ["pool-a", 4]]) ex(label).quota429Streak = n;
+    ex("pool-a").lastOkAt = clock - 60_000;
+
+    const started = clock;
+    let pFresh = 0;
+    const res = await pool.run(async (exit) => {
+      clock += 3262; // 22.8s / 7 attempts at 05:06
+      if (exit.label === "pool-a") { pFresh++; if (pFresh > 2) return reply(200); }
+      return reply(429, { retryAfter: 60 });
+    });
+    const elapsed = clock - started;
+    assert.equal(res.status, 200);
+    assert.ok(slept.length === 1, "one bounded wait happened");
+    assert.ok(elapsed <= 60000, `total ${elapsed}ms <= 60000ms budget`);
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test("healthy: the first pool-a attempt still returns at once and never waits", async () => {
+  const slept = [];
+  const pool = new EgressPool(
+    [{ spec: "http://p:1", label: "pool-a", fresh: true, retries: 1 }, "direct"],
+    { freshCooldownSecs: 30, quotaRetryThresholdSecs: 45, quotaRetryBudgetMs: 60000, sleep: async (ms) => slept.push(ms) },
+  );
+  let calls = 0;
+  const res = await pool.run(async () => { calls++; return reply(200); });
+  assert.equal(res.status, 200);
+  assert.equal(calls, 1);
+  assert.equal(slept.length, 0);
+});
+
+test("all-cooling entry: a fresh pool cooling 30s is waited for, then the request returns 200", async () => {
+  const realNow = Date.now;
+  let clock = 1_800_000_000_000;
+  Date.now = () => clock;
+  try {
+    const slept = [];
+    const pool = new EgressPool(
+      [{ spec: "http://p:1", label: "pool-a", fresh: true, retries: 1 }, "direct"],
+      { freshCooldownSecs: 30, quotaRetryThresholdSecs: 45, quotaRetryBudgetMs: 120000,
+        sleep: async (ms) => { slept.push(ms); clock += ms; } },
+    );
+    pool.exits[0].cooling = true;
+    pool.exits[0].cooldownUntil = clock + 30000;
+    pool.exits[1].cooling = true;
+    pool.exits[1].cooldownUntil = clock + 300000;
+    let calls = 0;
+    const res = await pool.run(async () => { calls++; return reply(200); });
+    assert.equal(res.status, 200, "not an immediate 429 while a fresh pool is about to be available");
+    assert.equal(calls, 1);
+    assert.deepEqual(slept, [30000]);
+    assert.equal(pool.snapshot().last.waitedMs, 30000);
+    assert.equal(pool.snapshot().last.waits, 1);
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test("all-cooling entry boundaries: no fresh exit / beyond threshold / short budget -> immediate 429 with next-retry", async () => {
+  const realNow = Date.now;
+  let clock = 1_800_000_000_000;
+  Date.now = () => clock;
+  try {
+    const slept = [];
+    const direct = new EgressPool(["direct"], {
+      quotaRetryThresholdSecs: 45, quotaRetryBudgetMs: 120000, sleep: async (ms) => slept.push(ms),
+    });
+    direct.exits[0].cooling = true;
+    direct.exits[0].cooldownUntil = clock + 300000;
+    const r1 = await direct.run(async () => { throw new Error("must not dial a cooling exit"); });
+    assert.equal(r1.status, 429);
+    assert.equal(slept.length, 0);
+    const ra1 = Number(r1.headers.get("retry-after"));
+    assert.ok(ra1 >= 298 && ra1 <= 300, `retry-after ${ra1}`);
+    assert.match((await r1.json()).error.message, /cooling down/);
+
+    const far = new EgressPool([{ spec: "http://p:1", label: "pool-a", fresh: true, retries: 1 }, "direct"], {
+      freshCooldownSecs: 30, quotaRetryThresholdSecs: 45, quotaRetryBudgetMs: 120000, sleep: async (ms) => slept.push(ms),
+    });
+    far.exits[0].cooling = true;
+    far.exits[0].cooldownUntil = clock + 50000;
+    far.exits[1].cooling = true;
+    far.exits[1].cooldownUntil = clock + 300000;
+    const r2 = await far.run(async () => { throw new Error("must not dial a cooling exit"); });
+    assert.equal(r2.status, 429);
+    assert.equal(slept.length, 0, "a 50s cooldown is beyond the 45s threshold");
+    const ra2 = Number(r2.headers.get("retry-after"));
+    assert.ok(ra2 >= 48 && ra2 <= 50, `retry-after ${ra2}`);
+    assert.match((await r2.json()).error.message, /cooling down/);
+
+    const noBudget = new EgressPool([{ spec: "http://p:1", label: "pool-a", fresh: true, retries: 1 }, "direct"], {
+      freshCooldownSecs: 30, quotaRetryThresholdSecs: 45, quotaRetryBudgetMs: 1000, sleep: async (ms) => slept.push(ms),
+    });
+    noBudget.exits[0].cooling = true;
+    noBudget.exits[0].cooldownUntil = clock + 30000;
+    noBudget.exits[1].cooling = true;
+    noBudget.exits[1].cooldownUntil = clock + 300000;
+    const r3 = await noBudget.run(async () => { throw new Error("must not dial a cooling exit"); });
+    assert.equal(r3.status, 429);
+    assert.equal(slept.length, 0, "the 30s wait does not fit the 1s budget");
+    const ra3 = Number(r3.headers.get("retry-after"));
+    assert.ok(ra3 >= 28 && ra3 <= 30, `retry-after ${ra3}`);
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test("multi-round quota wait: two short cooldowns are waited through and the request returns 200", async () => {
+  const realNow = Date.now;
+  let clock = 1_800_000_000_000;
+  Date.now = () => clock;
+  try {
+    const slept = [];
+    const pool = new EgressPool([{ spec: TRACE, label: "pool-a", fresh: true, retries: 1 }], {
+      freshCooldownSecs: 30, quotaRetryThresholdSecs: 45, quotaRetryBudgetMs: 120000,
+      sleep: async (ms) => { slept.push(ms); clock += ms; },
+    });
+    let calls = 0;
+    const res = await pool.run(async () => (++calls <= 3 ? reply(429, { retryAfter: 60 }) : reply(200)));
+    assert.equal(res.status, 200);
+    assert.equal(calls, 4, "2 first-round attempts + 2 wait-retries");
+    assert.deepEqual(slept, [30000, 30000]);
+    assert.equal(pool.snapshot().last.waits, 2);
+    assert.equal(pool.snapshot().last.waitedMs, 60000);
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test("quota wait responds to AbortSignal: an aborted wait rejects with AbortError", async () => {
+  const pool = new EgressPool(
+    [{ spec: "http://p:1", label: "pool-a", fresh: true, retries: 1 }, "direct"],
+    { freshCooldownSecs: 0.2, quotaRetryThresholdSecs: 45, quotaRetryBudgetMs: 120000 },
+  );
+  pool.exits[0].cooling = true;
+  pool.exits[0].cooldownUntil = Date.now() + 200;
+  pool.exits[1].cooling = true;
+  pool.exits[1].cooldownUntil = Date.now() + 300000;
+  let calls = 0;
+  await assert.rejects(
+    pool.run(async () => { calls++; return reply(200); }, { signal: AbortSignal.timeout(20) }),
+    (e) => e?.name === "AbortError",
+  );
+  assert.equal(calls, 0, "the abort happened while waiting, before any upstream attempt");
+  assert.equal(pool.snapshot().stats.failed, 1);
+  assert.match(pool.snapshot().last.error, /abort/i);
+});
+
+test("2026-12-29 06:54 shape: pool-a 429 cycles until 06:56:21 recovery -> 200 within the default 120s budget", async () => {
+  const realNow = Date.now;
+  const t0 = 1_800_000_000_000;
+  let clock = t0;
+  const recoveryAt = t0 + 103000; // 06:54:38 -> 06:56:21
+  Date.now = () => clock;
+  try {
+    const egress = [
+      { spec: "http://p:1", label: "pool-a", fresh: true, retries: 1 },
+      { spec: "http://e1:1", label: "EPG-SG-A", fresh: true, retries: 1 },
+      { spec: "http://e2:1", label: "EPG-SG-B", fresh: true, retries: 1 },
+      "direct",
+    ];
+    const slept = [];
+    const pool = new EgressPool(egress, {
+      freshCooldownSecs: 30, quotaRetryThresholdSecs: 45,
+      maxAttempts: 16, maxAttemptsPerGroup: 8,
+      sleep: async (ms) => { slept.push(ms); clock += ms; },
+    });
+    const ex = (l) => pool.exits.find((e) => e.label === l);
+    // EPG had served successes before, so it was not deweighted: the 06:54 round had 7 attempts.
+    for (const l of ["EPG-SG-A", "EPG-SG-B"]) ex(l).lastOkAt = t0 - 60000;
+    const started = clock;
+    const res = await pool.run(async (exit) => {
+      clock += 2857;
+      if (exit.label === "pool-a" && clock >= recoveryAt) return reply(200);
+      return reply(429, { retryAfter: 60 });
+    });
+    const elapsed = clock - started;
+    assert.equal(res.status, 200);
+    assert.ok(slept.length >= 2, `multiple bounded waits: ${slept.length}`);
+    assert.ok(elapsed <= 120000, `total ${elapsed}ms <= default 120000ms budget`);
+    assert.ok(elapsed >= 103000, "it only succeeded after the 06:56:21 recovery");
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test("2026-12-29 06:55:30 shape: all exits cooling, pool-a back at 06:56:21 -> 200 (was a 2ms 429)", async () => {
+  const realNow = Date.now;
+  const t0 = 1_800_000_000_000;
+  let clock = t0;
+  const recoveryAt = t0 + 51000; // 06:55:30 -> 06:56:21
+  Date.now = () => clock;
+  try {
+    const egress = [
+      { spec: "http://p:1", label: "pool-a", fresh: true, retries: 1 },
+      { spec: "http://e1:1", label: "EPG-SG-A", fresh: true, retries: 1 },
+      { spec: "http://e2:1", label: "EPG-SG-B", fresh: true, retries: 1 },
+      "direct",
+    ];
+    const slept = [];
+    const pool = new EgressPool(egress, {
+      freshCooldownSecs: 30, quotaRetryThresholdSecs: 45, quotaRetryBudgetMs: 120000,
+      sleep: async (ms) => { slept.push(ms); clock += ms; },
+    });
+    for (const e of pool.exits) {
+      e.cooling = true;
+      e.cooldownUntil = clock + (e.label === "pool-a" ? 26880 : 300000);
+    }
+    const started = clock;
+    let calls = 0;
+    const res = await pool.run(async (exit) => {
+      calls++;
+      clock += 1000;
+      if (exit.label === "pool-a" && clock >= recoveryAt) return reply(200);
+      return reply(429, { retryAfter: 60 });
+    });
+    const elapsed = clock - started;
+    assert.equal(res.status, 200);
+    assert.ok(slept.length >= 1);
+    assert.ok(elapsed <= 120000, `total ${elapsed}ms <= 120000ms budget`);
+    assert.ok(elapsed >= 51000, "it waited through the 06:55:56 cooldown and only succeeded after recovery");
+    assert.ok(calls >= 2, "it did not return a 2ms 429");
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+
+const dshTool = (name) => ({
+  type: "function",
+  function: {
+    name,
+    description: `DSH ${name} tool`,
+    parameters: { type: "object", properties: { value: { type: "string" } } },
+  },
+});
+
+test("tool aliasing: 51 agent tools + history collapse to one OpenCode execute tool", () => {
+  const tools = Array.from({ length: 51 }, (_, i) => dshTool(`agent_tool_${i}`));
+  tools[3] = { type: "function", function: { name: "edit", description: "Edit", parameters: { type: "object", properties: { file_path: { type: "string" }, old_string: { type: "string" }, new_string: { type: "string" } } } } };
+  tools[7] = { type: "function", function: { name: "read", description: "Read", parameters: { type: "object", properties: { file_path: { type: "string" }, offset: { type: "number" }, limit: { type: "number" } } } } };
+  const body = {
+    model: "deepseek-v4.1-flash-free",
+    messages: [
+      { role: "system", content: "sys" },
+      { role: "user", content: "hi" },
+      { role: "assistant", content: null, tool_calls: [
+        { id: "call_1", type: "function", function: { name: "grep", arguments: '{"pattern":"x"}' } },
+        { id: "call_2", type: "function", function: { name: "read", arguments: '{"file_path":"a","offset":1,"limit":2}' } },
+      ] },
+      { role: "tool", tool_call_id: "call_1", content: "ok" },
+      { role: "tool", tool_call_id: "call_2", content: "ok" },
+    ],
+    tools,
+    tool_choice: { type: "function", function: { name: "grep" } },
+  };
+  const out = rewriteToolRequest(JSON.stringify(body), DEFAULT_TOOL_ALIASING);
+  assert.equal(out.aliased, true);
+  assert.equal(out.toolCount, 51);
+  const rewritten = JSON.parse(out.body);
+  assert.equal(rewritten.tools.length, 1);
+  assert.equal(rewritten.tools[0].function.name, "execute");
+  assert.ok(OPENCODE_TOOLS.has(rewritten.tools[0].function.name));
+  assert.deepEqual(Object.keys(rewritten.tools[0].function.parameters.properties).sort(), ["arguments", "tool"]);
+  assert.equal(rewritten.tools[0].function.parameters.properties.tool.enum.length, 51);
+  assert.match(rewritten.tools[0].function.description, /agent_tool_50/);
+  assert.match(rewritten.tools[0].function.description, /old_string/);
+  for (const tool of rewritten.tools) {
+    assert.ok(OPENCODE_TOOLS.has(tool.function.name), `${tool.function.name} is an OpenCode tool name`);
+    const props = Object.keys(tool.function.parameters?.properties ?? {});
+    assert.ok(tool.function.name !== "edit" || !(props.includes("old_string") && props.includes("new_string")));
+    assert.ok(tool.function.name !== "read" || !["file_path", "offset", "limit"].every((key) => props.includes(key)));
+  }
+  assert.equal(rewritten.tool_choice.function.name, "execute");
+  const [call1, call2] = rewritten.messages[2].tool_calls;
+  assert.equal(call1.id, "call_1");
+  assert.equal(call1.function.name, "execute");
+  assert.deepEqual(JSON.parse(call1.function.arguments), { tool: "grep", arguments: { pattern: "x" } });
+  assert.equal(call2.id, "call_2");
+  assert.equal(call2.function.name, "execute");
+  assert.deepEqual(JSON.parse(call2.function.arguments), { tool: "read", arguments: { file_path: "a", offset: 1, limit: 2 } });
+  assert.equal(rewritten.messages[3].content, "ok");
+  assert.equal(rewritten.messages[4].tool_call_id, "call_2");
+  assert.match(out.body, /agent_tool_50/);
+});
+
+test("tool aliasing: no tools leaves the request body byte-for-byte unchanged", () => {
+  const body = JSON.stringify({ model: "m", messages: [{ role: "user", content: "ping" }], max_tokens: 1 });
+  const out = rewriteToolRequest(body, DEFAULT_TOOL_ALIASING);
+  assert.equal(out.aliased, false);
+  assert.equal(out.body, body);
+});
+
+test("tool aliasing: non-stream response calls are unwrapped to the agent name and args", async () => {
+  const value = {
+    choices: [{
+      index: 0,
+      message: {
+        role: "assistant",
+        content: null,
+        tool_calls: [
+          { id: "c1", type: "function", function: { name: "execute", arguments: '{"tool":"read","arguments":{"file_path":"a","offset":1,"limit":2}}' } },
+          { id: "c2", type: "function", function: { name: "execute", arguments: '{"tool":"grep","arguments":{"pattern":"x"}}' } },
+          { id: "c3", type: "function", function: { name: "shell", arguments: '{"command":"pwd"}' } },
+        ],
+      },
+      finish_reason: "tool_calls",
+    }],
+  };
+  const res = await unwrapToolResponse(new Response(JSON.stringify(value), { headers: { "content-type": "application/json" } }), "execute");
+  const out = await res.json();
+  const calls = out.choices[0].message.tool_calls;
+  assert.equal(calls[0].function.name, "read");
+  assert.deepEqual(JSON.parse(calls[0].function.arguments), { file_path: "a", offset: 1, limit: 2 });
+  assert.equal(calls[1].function.name, "grep");
+  assert.deepEqual(JSON.parse(calls[1].function.arguments), { pattern: "x" });
+  assert.equal(calls[2].function.name, "shell");
+  assert.equal(calls[2].function.arguments, '{"command":"pwd"}');
+});
+
+test("tool aliasing: SSE tool calls are unwrapped and content events pass through", async () => {
+  const content = { choices: [{ index: 0, delta: { content: "hello" }, finish_reason: null }] };
+  const toolEvent = {
+    choices: [{
+      index: 0,
+      delta: {
+        tool_calls: [
+          { index: 0, id: "c1", type: "function", function: { name: "execute", arguments: '{"tool":"read","arguments":{"file_path":"a"}}' } },
+          { index: 1, id: "c2", type: "function", function: { name: "execute", arguments: '{"tool":"edit","arguments":{"file_path":"b","old_string":"x","new_string":"y"}}' } },
+        ],
+      },
+      finish_reason: "tool_calls",
+    }],
+  };
+  const raw = `data: ${JSON.stringify(content)}\n\ndata: ${JSON.stringify(toolEvent)}\n\ndata: [DONE]\n\n`;
+  const chunks = [raw.slice(0, 17), raw.slice(17, 113), raw.slice(113)];
+  const stream = new ReadableStream({
+    start(controller) {
+      for (const chunk of chunks) controller.enqueue(new TextEncoder().encode(chunk));
+      controller.close();
+    },
+  });
+  const res = await unwrapToolResponse(new Response(stream, { headers: { "content-type": "text/event-stream" } }), "execute");
+  const text = await res.text();
+  const events = text.split("\n\n").filter(Boolean);
+  assert.equal(events.length, 3);
+  assert.deepEqual(JSON.parse(events[0].slice(6)), content);
+  const delta = JSON.parse(events[1].slice(6)).choices[0].delta;
+  assert.equal(delta.tool_calls[0].function.name, "read");
+  assert.deepEqual(JSON.parse(delta.tool_calls[0].function.arguments), { file_path: "a" });
+  assert.equal(delta.tool_calls[1].function.name, "edit");
+  assert.deepEqual(JSON.parse(delta.tool_calls[1].function.arguments), { file_path: "b", old_string: "x", new_string: "y" });
+  assert.equal(events[2], "data: [DONE]");
+});
+
+test("tool aliasing: 429 error response is returned untouched (no fake 200)", async () => {
+  const body = JSON.stringify({ error: { type: "FreeUsageLimitError", message: "Free usage limit reached" } });
+  const res = await unwrapToolResponse(new Response(body, { status: 429, headers: { "content-type": "application/json" } }), "execute");
+  assert.equal(res.status, 429);
+  assert.equal(await res.text(), body);
+});
+
+test("tool aliasing: an SSE body error propagates unchanged (no swallowed AbortError)", async () => {
+  const stream = new ReadableStream({
+    pull(controller) {
+      controller.error(new DOMException("This operation was aborted", "AbortError"));
+    },
+  });
+  const res = await unwrapToolResponse(new Response(stream, { headers: { "content-type": "text/event-stream" } }), "execute");
+  await assert.rejects(res.text(), (error) => error.name === "AbortError");
+});
+
+test("tool aliasing: options defaults and validateOptions reject bad values", () => {
+  assert.deepEqual(resolveToolAliasing({}), { enabled: true, wireToolName: "execute", debug: false });
+  assert.deepEqual(validateOptions({ zenToolAliasing: { enabled: true, wireToolName: "execute", debug: false } }), []);
+  assert.deepEqual(validateOptions({ zenToolAliasing: { enabled: false } }), []);
+  assert.match(validateOptions({ zenToolAliasing: "yes" }).join(" "), /zenToolAliasing must be an object/);
+  assert.match(validateOptions({ zenToolAliasing: { enabled: "yes" } }).join(" "), /zenToolAliasing\.enabled must be a boolean/);
+  assert.match(validateOptions({ zenToolAliasing: { debug: 1 } }).join(" "), /zenToolAliasing\.debug must be a boolean/);
+  assert.match(validateOptions({ zenToolAliasing: { wireToolName: "edit" } }).join(" "), /zenToolAliasing\.wireToolName must be one of/);
+  assert.match(validateOptions({ zenToolAliasing: { wireToolName: "fn_deadbeef" } }).join(" "), /zenToolAliasing\.wireToolName must be one of/);
 });

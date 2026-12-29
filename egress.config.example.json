@@ -27,7 +27,24 @@
   "timeoutMs": 60000,
   "selfCheckSecs": 300,
   "selfCheckMs": 60000,
-  "selfCheckBackoffSecs": [300, 900, 3600],
+  "selfCheckBackoffSecs": [
+    300,
+    900,
+    3600
+  ],
+  "selfCheckProbeBackoffSecs": [
+    300,
+    600,
+    1200,
+    3600
+  ],
   "freshCooldownSecs": 30,
-  "uiPort": 14327
+  "quotaRetryThresholdSecs": 45,
+  "quotaRetryBudgetMs": 120000,
+  "uiPort": 14327,
+  "zenToolAliasing": {
+    "enabled": true,
+    "wireToolName": "execute",
+    "debug": false
+  }
 }
