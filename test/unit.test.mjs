@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { EgressPool, OPENCODE_TOOLS, normalizeExits, redactSpec, redactText, validateOptions, writeStateFile } from "../lib/egress.mjs";
-import { DEFAULT_TOOL_ALIASING, DEFAULT_TOOL_CALL_RETRY_MAX, DIRECT_TOOL_MAP, guardToolResponse, inspectToolResponse, resolveToolAliasing, rewriteToolRequest, transformBufferedToolResponse, collectToolCalls, unwrapToolResponse } from "../lib/tool-aliasing.mjs";
+import { DEFAULT_TOOL_ALIASING, DEFAULT_TOOL_CALL_RETRY_MAX, DIRECT_TOOL_MAP, guardToolResponse, inspectToolResponse, repairJsonText, repairToolResponse, resolveToolAliasing, rewriteToolRequest, transformBufferedToolResponse, collectToolCalls, unwrapToolCalls, unwrapToolResponse } from "../lib/tool-aliasing.mjs";
 import { fetchWithHeaderTimeout, resolveEnvExits, envExitProxy, selfCheckBody, attemptSessionID, attemptSessionHeaders } from "../index.mjs";
 import { buildStatus, startUiServer } from "../ui.mjs";
 
@@ -1408,10 +1408,12 @@ test("tool aliasing: buffered SSE reassembles direct wire fragments and maps par
 const BAD_TOOL_ARGS = {
   unterminated: '{"tool": "bash\\">\\n',
   invalidEscape: '{"tool":"bash","arguments":{"command":"sed -n \'/func (b \\*CFBypasser) GetTurnstileToken/,/^}/p\'"}}',
-  rawNewlineXml: '{"tool":"bash","arguments":{"command":"echo a\n<parameter name=\\"x\\">b"}}',
+  invalidEscapeApostrophe: String.raw`{"tool":"bash","arguments":{"command":"echo \'hi\'"}}`,
+  rawNewlineXml: '{"tool":"bash","arguments":{"command":"echo a\n<parameter name="x">b"}}',
+  rawNewlineOnly: '{"tool":"bash","arguments":{"command":"echo a\nb"}}',
 };
 
-test("tool aliasing: inspectToolResponse flags the three real malformed JSON classes", () => {
+test("tool aliasing: inspectToolResponse flags the real malformed JSON classes", () => {
   for (const [label, args] of Object.entries(BAD_TOOL_ARGS)) {
     let threw = false;
     try { JSON.parse(args); } catch { threw = true; }
@@ -1423,9 +1425,59 @@ test("tool aliasing: inspectToolResponse flags the three real malformed JSON cla
     assert.equal(v.invalidCount, 1);
     assert.deepEqual(v.reasons, ["syntax"]);
   }
-  const good = { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { name: "shell", arguments: '{"command":"pwd"}' } }] } }] };
+  const good = { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { name: "execute", arguments: '{"tool":"bash","arguments":{"command":"echo ok","description":"Print ok"}}' } }] } }] };
   const raw = `data: ${JSON.stringify(good)}\n\ndata: [DONE]\n\n`;
   assert.deepEqual(inspectToolResponse(raw, "text/event-stream", "execute"), { ok: true, toolCallCount: 1, invalidCount: 0, reasons: [] });
+  for (const malformed of ['{"tool":"bash"}', '{"tool":"bash","arguments":"{}"}', '{"tool":"bash","arguments":null}', '{"tool":"bash","arguments":1}', '{"tool":"bash","arguments":[]}']) {
+    const ev = { choices: [{ delta: { tool_calls: [{ function: { name: "execute", arguments: malformed } }] } }] };
+    const result = inspectToolResponse(`data: ${JSON.stringify(ev)}\n\ndata: [DONE]\n\n`, "text/event-stream", "execute");
+    assert.equal(result.ok, false, malformed);
+    assert.deepEqual(result.reasons, ["shape"]);
+    const parsed = JSON.parse(malformed);
+    assert.equal(unwrapToolCalls({ choices: [{ message: { tool_calls: [{ function: { name: "execute", arguments: malformed } }] } }] }, "execute"), false);
+    assert.equal(Object.hasOwn(parsed, "arguments") && typeof parsed.arguments === "object" && parsed.arguments !== null && !Array.isArray(parsed.arguments), malformed.includes('"arguments":{}'));
+  }
+});
+
+test("tool aliasing: repairJsonText fixes only bare controls and invalid escapes", () => {
+  const valid = '{"tool":"bash","arguments":{"command":"pwd"}}';
+  assert.equal(repairJsonText(valid), null, "valid JSON is left byte-for-byte alone");
+  assert.equal(repairJsonText(BAD_TOOL_ARGS.unterminated), null, "the 19-char broken sample is not repairable");
+  assert.equal(repairJsonText(BAD_TOOL_ARGS.rawNewlineXml), null, "raw newline + unescaped XML quotes is not repairable");
+
+  const fixed = repairJsonText(BAD_TOOL_ARGS.invalidEscape);
+  assert.ok(fixed);
+  assert.deepEqual(JSON.parse(fixed), {
+    tool: "bash",
+    arguments: { command: "sed -n '/func (b \\*CFBypasser) GetTurnstileToken/,/^}/p'" },
+  });
+  const fixedApostrophe = repairJsonText(BAD_TOOL_ARGS.invalidEscapeApostrophe);
+  assert.ok(fixedApostrophe);
+  assert.equal(JSON.parse(fixedApostrophe).arguments.command, "echo \\'hi\\'");
+  const fixedNewline = repairJsonText(BAD_TOOL_ARGS.rawNewlineOnly);
+  assert.ok(fixedNewline);
+  assert.equal(JSON.parse(fixedNewline).arguments.command, "echo a\nb");
+
+  const badUnicode = String.raw`{"tool":"bash","arguments":{"command":"echo \uZZZZ"}}`;
+  const fixedUnicode = repairJsonText(badUnicode);
+  assert.ok(fixedUnicode);
+  assert.equal(JSON.parse(fixedUnicode).arguments.command, "echo \\uZZZZ");
+});
+
+test("tool aliasing: repairToolResponse re-validates shape and leaves valid JSON alone", () => {
+  const valid = goodToolSse();
+  const r = repairToolResponse(valid, "text/event-stream", "execute");
+  assert.equal(r.ok, false);
+  assert.equal(r.text, valid, "a valid response is not rewritten by the repair pass");
+
+  const jsonBad = JSON.stringify({ choices: [{ message: { tool_calls: [{ function: { name: "execute", arguments: BAD_TOOL_ARGS.invalidEscape } }] } }] });
+  const rj = repairToolResponse(jsonBad, "application/json", "execute");
+  assert.equal(rj.ok, true);
+  assert.equal(rj.repairedCount, 1);
+  assert.deepEqual(JSON.parse(collectToolCalls(rj.text, "application/json")[0].arguments), JSON.parse(repairJsonText(BAD_TOOL_ARGS.invalidEscape)));
+
+  const badShape = JSON.stringify({ choices: [{ message: { tool_calls: [{ function: { name: "execute", arguments: '{"tool":123,"arguments":{}}' } }] } }] });
+  assert.equal(repairToolResponse(badShape, "application/json", "execute").ok, false, "valid JSON with a bad execute shape is not deliverable");
 });
 
 const sseDoc = (events) => events.map((e) => `data: ${JSON.stringify(e)}`).join("\n\n") + "\n\ndata: [DONE]\n\n";
@@ -1437,6 +1489,38 @@ function badToolSse(text = "BAD-TEXT") {
 function goodToolSse() {
   return sseDoc([{ choices: [{ index: 0, delta: { content: "GOOD", tool_calls: [{ index: 0, id: "goodcall", type: "function", function: { name: "execute", arguments: '{"tool":"bash","arguments":{"command":"pwd"}}' } }] }, finish_reason: "tool_calls" }], usage: { total_tokens: 3 } }]);
 }
+
+function repairableToolSse(text = "REPAIRED") {
+  return sseDoc([{ choices: [{ index: 0, delta: { content: text, tool_calls: [{ index: 0, id: "repaircall", type: "function", function: { name: "execute", arguments: BAD_TOOL_ARGS.invalidEscape } }] }, finish_reason: "tool_calls" }] }]);
+}
+
+test("tool aliasing: guard repairs a repairable tool JSON without retrying", async () => {
+  let n = 0;
+  const events = [];
+  const out = await guardToolResponse(async () => { n++; return new Response(repairableToolSse(), { headers: { "content-type": "text/event-stream" } }); }, { maxRetries: 3, wireToolName: "execute", onEvent: (e) => events.push(e) });
+  assert.equal(n, 1, "a repairable response is delivered without a retry");
+  assert.equal(out.attempts, 1);
+  assert.equal(out.repaired, true);
+  assert.equal(out.exhausted, undefined);
+  assert.deepEqual(events.map((e) => e.type), ["malformed", "repaired"]);
+  const calls = collectToolCalls(await out.response.text(), "text/event-stream");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].name, "bash");
+  assert.equal(JSON.parse(calls[0].arguments).command, "sed -n '/func (b \\*CFBypasser) GetTurnstileToken/,/^}/p'");
+});
+
+test("tool aliasing: guard retries unfixable JSON and repairs the retry", async () => {
+  let n = 0;
+  const events = [];
+  const out = await guardToolResponse(async () => { n++; return new Response(n === 1 ? badToolSse() : repairableToolSse(), { headers: { "content-type": "text/event-stream" } }); }, { maxRetries: 3, wireToolName: "execute", onEvent: (e) => events.push(e) });
+  assert.equal(n, 2);
+  assert.equal(out.attempts, 2);
+  assert.equal(out.repaired, true);
+  assert.deepEqual(events.map((e) => e.type), ["malformed", "retry", "malformed", "repaired"]);
+  const calls = collectToolCalls(await out.response.text(), "text/event-stream");
+  assert.equal(calls[0].name, "bash");
+  assert.equal(JSON.parse(calls[0].arguments).command, "sed -n '/func (b \\*CFBypasser) GetTurnstileToken/,/^}/p'");
+});
 
 test("tool aliasing: guard retries invalid tool JSON and only the successful attempt reaches the caller", async () => {
   let n = 0;
@@ -1475,11 +1559,11 @@ test("tool aliasing: default 51-tool wire (one execute) + guard retry still reco
 test("tool aliasing: guard exhausts toolCallRetryMax and hands the last response through", async () => {
   let n = 0;
   const events = [];
-  const out = await guardToolResponse(async () => { n++; return new Response(badToolSse(), { headers: { "content-type": "text/event-stream" } }); }, { maxRetries: 2, wireToolName: "execute", onEvent: (e) => events.push(e) });
-  assert.equal(n, 3);
-  assert.equal(out.attempts, 3);
+  const out = await guardToolResponse(async () => { n++; return new Response(badToolSse(), { headers: { "content-type": "text/event-stream" } }); }, { maxRetries: 3, wireToolName: "execute", onEvent: (e) => events.push(e) });
+  assert.equal(n, 4);
+  assert.equal(out.attempts, 4);
   assert.equal(out.exhausted, true);
-  assert.deepEqual(events.map((e) => e.type), ["malformed", "retry", "malformed", "retry", "malformed", "exhausted"]);
+  assert.deepEqual(events.map((e) => e.type), ["malformed", "retry", "malformed", "retry", "malformed", "retry", "malformed", "exhausted"]);
   const calls = collectToolCalls(await out.response.text(), "text/event-stream");
   assert.equal(calls[0].name, "execute");
   assert.equal(calls[0].arguments, BAD_TOOL_ARGS.unterminated);
@@ -1533,23 +1617,24 @@ test("tool aliasing: guard read responds to the caller's AbortSignal", async () 
   await assert.rejects(guardToolResponse(never, { maxRetries: 2, wireToolName: "execute", signal: ac2.signal }), (e) => e.name === "AbortError");
 });
 
-test("toolCallRetryMax: default 2, validateOptions accepts 0..5 and rejects others", () => {
-  assert.equal(DEFAULT_TOOL_CALL_RETRY_MAX, 2);
+test("toolCallRetryMax: default 3, validateOptions accepts 0..8 and rejects others", () => {
+  assert.equal(DEFAULT_TOOL_CALL_RETRY_MAX, 3);
   assert.deepEqual(validateOptions({ toolCallRetryMax: 0 }), []);
-  assert.deepEqual(validateOptions({ toolCallRetryMax: 5 }), []);
-  assert.match(validateOptions({ toolCallRetryMax: 6 }).join(" "), /toolCallRetryMax must be a number in \[0, 5\]/);
-  assert.match(validateOptions({ toolCallRetryMax: -1 }).join(" "), /toolCallRetryMax must be a number in \[0, 5\]/);
-  assert.match(validateOptions({ toolCallRetryMax: "2" }).join(" "), /toolCallRetryMax must be a number in \[0, 5\]/);
+  assert.deepEqual(validateOptions({ toolCallRetryMax: 8 }), []);
+  assert.match(validateOptions({ toolCallRetryMax: 9 }).join(" "), /toolCallRetryMax must be a number in \[0, 8\]/);
+  assert.match(validateOptions({ toolCallRetryMax: -1 }).join(" "), /toolCallRetryMax must be a number in \[0, 8\]/);
+  assert.match(validateOptions({ toolCallRetryMax: "3" }).join(" "), /toolCallRetryMax must be a number in \[0, 8\]/);
 });
 
 test("status API exposes toolResilience counters from the state file", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "zen-multi-tr-"));
   const statePath = path.join(dir, "state.json");
-  fs.writeFileSync(statePath, JSON.stringify({ stats: {}, exits: [], toolRetries: 3, toolMalformed: 1, lastToolRetry: { at: "2026-01-01T00:00:00.000Z", attempt: 1, reason: "invalid_json", outcome: "recovered" } }));
+  fs.writeFileSync(statePath, JSON.stringify({ stats: {}, exits: [], toolRetries: 3, toolMalformed: 1, toolRepairs: 2, lastToolRetry: { at: "2026-01-01T00:00:00.000Z", attempt: 1, reason: "invalid_json", outcome: "recovered" } }));
   try {
-    const d = buildStatus({ statePath, options: { toolCallRetryMax: 2 } });
-    assert.equal(d.config.toolCallRetryMax, 2);
-    assert.deepEqual(d.toolResilience, { toolRetries: 3, toolMalformed: 1, lastToolRetry: { at: "2026-01-01T00:00:00.000Z", attempt: 1, reason: "invalid_json", outcome: "recovered" } });
+    const d = buildStatus({ statePath, options: { toolCallRetryMax: 3, freshDrawTimeoutMs: 30000 } });
+    assert.equal(d.config.toolCallRetryMax, 3);
+    assert.equal(d.config.freshDrawTimeoutMs, 30000);
+    assert.deepEqual(d.toolResilience, { toolRetries: 3, toolMalformed: 1, toolRepairs: 2, lastToolRetry: { at: "2026-01-01T00:00:00.000Z", attempt: 1, reason: "invalid_json", outcome: "recovered" } });
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -1601,16 +1686,22 @@ test("fresh draw: transport errors also draw a new IP without cooling or waiting
   assert.equal(pool.snapshot().exits[0].cooling, false);
 });
 
-test("freshDrawMax/freshDrawBudgetMs: defaults and validateOptions range", () => {
+test("freshDrawMax/freshDrawBudgetMs/freshDrawTimeoutMs: defaults and validateOptions range", () => {
   const pool = new EgressPool(["direct"]);
   assert.equal(pool.options.freshDrawMax, 8);
-  assert.equal(pool.options.freshDrawBudgetMs, 60000);
-  assert.deepEqual(validateOptions({ freshDrawMax: 8, freshDrawBudgetMs: 60000 }), []);
+  assert.equal(pool.options.freshDrawBudgetMs, 120000);
+  assert.equal(pool.options.freshDrawTimeoutMs, 30000);
+  assert.deepEqual(validateOptions({ freshDrawMax: 8, freshDrawBudgetMs: 120000, freshDrawTimeoutMs: 30000 }), []);
   assert.match(validateOptions({ freshDrawMax: -1 }).join(" "), /freshDrawMax must be a number in \[0, 50\]/);
   assert.match(validateOptions({ freshDrawMax: 51 }).join(" "), /freshDrawMax must be a number in \[0, 50\]/);
   assert.match(validateOptions({ freshDrawMax: "8" }).join(" "), /freshDrawMax must be a number in \[0, 50\]/);
   assert.match(validateOptions({ freshDrawBudgetMs: 600001 }).join(" "), /freshDrawBudgetMs must be a number in \[0, 600000\]/);
   assert.match(validateOptions({ freshDrawBudgetMs: -1 }).join(" "), /freshDrawBudgetMs must be a number in \[0, 600000\]/);
+  assert.deepEqual(validateOptions({ freshDrawTimeoutMs: 5000 }), []);
+  assert.deepEqual(validateOptions({ freshDrawTimeoutMs: 120000 }), []);
+  assert.match(validateOptions({ freshDrawTimeoutMs: 4999 }).join(" "), /freshDrawTimeoutMs must be a number in \[5000, 120000\]/);
+  assert.match(validateOptions({ freshDrawTimeoutMs: 120001 }).join(" "), /freshDrawTimeoutMs must be a number in \[5000, 120000\]/);
+  assert.match(validateOptions({ freshDrawTimeoutMs: "30000" }).join(" "), /freshDrawTimeoutMs must be a number in \[5000, 120000\]/);
 });
 
 test("fresh draw budget exhausted: bounded 429 with correct next-retry, no wait/no infinite loop", async () => {
@@ -1666,6 +1757,74 @@ test("fresh draw responds to AbortSignal", async () => {
     (e) => e?.name === "AbortError",
   );
   assert.equal(calls, 1, "the aborted draw stops before the next attempt");
+});
+
+test("freshDrawTimeoutMs: a hung draw is cut as transport and the next draw succeeds", async () => {
+  const pool = new EgressPool(
+    [{ spec: TRACE, label: "pool-a", fresh: true, retries: 1 }],
+    { freshDrawMax: 4, freshDrawBudgetMs: 60000, freshDrawTimeoutMs: 20, freshCooldownSecs: 30, quotaRetryThresholdSecs: 0 },
+  );
+  let calls = 0;
+  const res = await pool.run(async (exit, i, signal) => {
+    calls++;
+    if (calls === 1) return new Promise((_, reject) => {
+      signal?.addEventListener("abort", () => reject(signal.reason ?? new DOMException("aborted", "AbortError")), { once: true });
+    });
+    return reply(200);
+  });
+  assert.equal(res.status, 200);
+  assert.equal(calls, 2, "the timed-out draw is followed by the next fresh draw");
+  const s = pool.snapshot();
+  assert.equal(s.last.draws, 2);
+  assert.equal(s.last.attempts, 2);
+  assert.equal(s.exits[0].transport, 1);
+  assert.equal(s.exits[0].ok, 1);
+  assert.equal(s.exits[0].cooling, false);
+});
+
+test("freshDrawTimeoutMs: every hung draw is cut and the request ends in a bounded 429", async () => {
+  const pool = new EgressPool(
+    [{ spec: TRACE, label: "pool-a", fresh: true, retries: 1 }],
+    { freshDrawMax: 3, freshDrawBudgetMs: 60000, freshDrawTimeoutMs: 15, freshCooldownSecs: 30, quotaRetryThresholdSecs: 0 },
+  );
+  let calls = 0;
+  const res = await pool.run(async (exit, i, signal) => {
+    calls++;
+    return new Promise((_, reject) => {
+      signal?.addEventListener("abort", () => reject(signal.reason ?? new DOMException("aborted", "AbortError")), { once: true });
+    });
+  });
+  assert.equal(res.status, 429);
+  assert.equal(calls, 3, "all freshDrawMax draws are cut by the per-draw timeout");
+  const s = pool.snapshot();
+  assert.equal(s.last.draws, 3);
+  assert.equal(s.exits[0].transport, 3);
+  assert.equal(s.exits[0].cooling, true);
+  const ra = Number(res.headers.get("retry-after"));
+  assert.ok(ra >= 29 && ra <= 30, `next-retry is the fresh short cooldown, got ${ra}s`);
+  assert.match((await res.json()).error.message, /all egresses exhausted/);
+});
+
+test("freshDrawTimeoutMs: caller AbortSignal interrupts a hung draw", async () => {
+  const ac = new AbortController();
+  const pool = new EgressPool(
+    [{ spec: TRACE, label: "pool-a", fresh: true, retries: 1 }],
+    { freshDrawMax: 5, freshDrawBudgetMs: 60000, freshDrawTimeoutMs: 60000 },
+  );
+  const p = pool.run(async (exit, i, signal) => new Promise((_, reject) => {
+    signal?.addEventListener("abort", () => reject(signal.reason ?? new DOMException("aborted", "AbortError")), { once: true });
+  }), { signal: ac.signal });
+  setTimeout(() => ac.abort(new DOMException("This operation was aborted", "AbortError")), 10);
+  await assert.rejects(p, (e) => e?.name === "AbortError");
+});
+
+test("freshDrawTimeoutMs does not cut non-draw exits", async () => {
+  const pool = new EgressPool(["direct"], { freshDrawMax: 0, freshDrawTimeoutMs: 10, timeoutMs: 60000 });
+  const res = await pool.run(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    return reply(200);
+  });
+  assert.equal(res.status, 200);
 });
 
 test("fresh draw leaves a quota-429-streaked fixed exit deweighted to one attempt", async () => {

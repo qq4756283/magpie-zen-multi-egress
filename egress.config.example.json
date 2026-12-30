@@ -20,12 +20,12 @@
     }
   ],
   "strategy": "failover",
-  "maxAttempts": 16,
-  "maxAttemptsPerGroup": 8,
+  "maxAttempts": 20,
+  "maxAttemptsPerGroup": 16,
   "cooldownSecs": 300,
   "transportCooldownSecs": 20,
   "timeoutMs": 60000,
-  "toolCallRetryMax": 2,
+  "toolCallRetryMax": 3,
   "selfCheckSecs": 300,
   "selfCheckMs": 60000,
   "selfCheckBackoffSecs": [
@@ -43,12 +43,13 @@
   "quotaRetryThresholdSecs": 45,
   "quotaRetryBudgetMs": 120000,
   "freshDrawMax": 8,
-  "freshDrawBudgetMs": 60000,
+  "freshDrawBudgetMs": 120000,
   "uiPort": 14327,
   "zenToolAliasing": {
     "enabled": true,
     "wireToolName": "execute",
     "debug": false,
     "directToolMapping": false
-  }
+  },
+  "freshDrawTimeoutMs": 30000
 }

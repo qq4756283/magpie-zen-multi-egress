@@ -4,6 +4,39 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.3.3] — 2026-12-30
+
+### Added
+
+- `freshDrawTimeoutMs` (default `30000`, range 5000–120000) bounds each fresh rotating-pool
+  draw's wait for response headers. A timeout counts as transport failure and immediately draws
+  again; non-fresh exits continue to use `timeoutMs`.
+- Conservative tool-argument JSON repair before retry: bare control characters in strings are
+  escaped and invalid backslash escapes are doubled; repaired input must parse and pass the
+  strict `execute` shape check (`tool` a non-empty string, `arguments` a non-array object).
+  Unrepairable input still retries and, on exhaustion, passes through unchanged without a false
+  success.
+- Strict `execute` shape validation: a missing `arguments` field, or `arguments` that is a
+  string, `null`, number or array, is invalid (not just non-JSON). Invalid tool calls are
+  retried within `toolCallRetryMax`; the last response is passed through unchanged on exhaustion.
+- Unit coverage increased from 89 to 97 tests, including fresh draw timeout/abort and JSON repair.
+
+### Changed
+
+- `freshDrawBudgetMs` default increased from 60000 to 120000; `toolCallRetryMax` default increased
+  from 2 to 3 (validation range 0–8).
+- Local configuration now uses `freshDrawMax: 12`, `freshDrawBudgetMs: 150000`,
+  `freshDrawTimeoutMs: 30000`, `maxAttemptsPerGroup: 16`, and `maxAttempts: 20`.
+- Example config matches code defaults: `freshDrawMax: 8`, `freshDrawBudgetMs: 120000`,
+  `freshDrawTimeoutMs: 30000`, and `toolCallRetryMax: 3`.
+
+### Boundaries
+
+- Valid JSON is not rewritten. Repair is limited to literal control characters inside strings and
+  invalid backslash escapes; it does not repair malformed JSON structure or unescaped quotes.
+  Failed repair/shape validation retries within the finite budget and ultimately preserves the
+  original last response.
+
 ## [0.3.2] — 2026-12-30
 
 ### Added

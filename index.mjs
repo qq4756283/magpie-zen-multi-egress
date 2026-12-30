@@ -9,7 +9,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { EgressPool, redactSpec, redactText, validateOptions, writeStateFile } from "./lib/egress.mjs";
+import { EgressPool, isRotatingFresh, redactSpec, redactText, validateOptions, writeStateFile } from "./lib/egress.mjs";
 import { resolveToolAliasing, rewriteToolRequest, guardToolResponse, DEFAULT_TOOL_CALL_RETRY_MAX } from "./lib/tool-aliasing.mjs";
 import { startUiServer, DEFAULT_UI_PORT } from "./ui.mjs";
 
@@ -239,17 +239,22 @@ export const ZenMultiPlugin = async (input, options = {}) => {
   if (problems.length) throw new Error(`zen-multi: invalid options: ${problems.join("; ")}`);
   const toolAliasing = resolveToolAliasing(options);
   const toolCallRetryMax = options.toolCallRetryMax === undefined ? DEFAULT_TOOL_CALL_RETRY_MAX : Number(options.toolCallRetryMax);
-  const toolStats = { toolRetries: 0, toolMalformed: 0, lastToolRetry: null };
+  const toolStats = { toolRetries: 0, toolMalformed: 0, toolRepairs: 0, lastToolRetry: null };
   const { ZenFreePlugin } = await importZenFree();
   const base = await ZenFreePlugin(input, {});
   // Only pass what the caller set: an explicit undefined would override the
   // pool's defaults ({} spread with undefined = key present, value undefined).
   const picked = {};
-  for (const k of ["strategy", "maxAttempts", "maxAttemptsPerGroup", "retriesPerExit", "cooldownSecs", "transportCooldownSecs", "selfCheckSecs", "selfCheckBackoffSecs", "selfCheckFastBackoffSecs", "selfCheckProbeBackoffSecs", "freshCooldownSecs", "quotaRetryThresholdSecs", "quotaRetryBudgetMs", "freshDrawMax", "freshDrawBudgetMs"]) {
+  for (const k of ["strategy", "maxAttempts", "maxAttemptsPerGroup", "retriesPerExit", "cooldownSecs", "transportCooldownSecs", "selfCheckSecs", "selfCheckBackoffSecs", "selfCheckFastBackoffSecs", "selfCheckProbeBackoffSecs", "freshCooldownSecs", "quotaRetryThresholdSecs", "quotaRetryBudgetMs", "freshDrawMax", "freshDrawBudgetMs", "freshDrawTimeoutMs"]) {
     if (options[k] !== undefined) picked[k] = options[k];
   }
   const pool = new EgressPool(await resolveEnvExits(options.egress), picked);
   const timeoutMs = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : 0;
+  // Fresh draws use freshDrawTimeoutMs for the wait-to-headers timeout; the
+  // pool also enforces it and aborts this attempt's signal.
+  const freshDrawTimeoutMs = Number(options.freshDrawTimeoutMs ?? 30000);
+  const freshDrawTimeoutEnabled = freshDrawTimeoutMs > 0;
+  const freshDrawEnabled = Number(options.freshDrawMax ?? 8) > 0;
   const stateFile = options.stateFile === false
     ? null
     : typeof options.stateFile === "string" && options.stateFile
@@ -298,18 +303,22 @@ export const ZenMultiPlugin = async (input, options = {}) => {
     const body = alias.body;
     const headers = new Headers(request.headers);
     const signal = request.signal;
-    const runUpstream = () => pool.run(async (exit) => {
+    const runUpstream = () => pool.run(async (exit, i, attemptSignal) => {
       const proxy = await envExitProxy(exit);
       // Every attempt gets its own ses_: reusing the one the base cached for
       // this DSH session keeps a 429 sticky across egresses (session affinity).
       const attemptHeaders = attemptSessionHeaders(headers, attemptSessionID());
+      const draw = freshDrawEnabled && isRotatingFresh(exit);
       return EGRESS.run(
         {
           proxy: proxy === "direct" ? false : proxy,
           keepalive: exit.fresh ? false : undefined,
-          timeoutMs,
+          // A fresh draw's wait-to-headers timeout is the shorter
+          // freshDrawTimeoutMs; EgressPool also aborts attemptSignal on the same
+          // deadline, so a hung draw is cut even if the base drops the signal.
+          timeoutMs: draw && freshDrawTimeoutEnabled ? freshDrawTimeoutMs : timeoutMs,
         },
-        () => baseLoaderFetch(new Request(request.url, { method: request.method, headers: attemptHeaders, body, signal })),
+        () => baseLoaderFetch(new Request(request.url, { method: request.method, headers: attemptHeaders, body, signal: attemptSignal ?? signal })),
       );
     }, {
       signal,
@@ -339,6 +348,10 @@ export const ZenMultiPlugin = async (input, options = {}) => {
       } else if (ev.type === "recovered") {
         if (toolStats.lastToolRetry) toolStats.lastToolRetry.outcome = "recovered";
         log("warn", `zen-multi: tool-call JSON retry succeeded after ${ev.attempts} attempt(s)`);
+      } else if (ev.type === "repaired") {
+        toolStats.toolRepairs++;
+        if (toolStats.lastToolRetry) toolStats.lastToolRetry.outcome = "repaired";
+        log("warn", `zen-multi: tool-call JSON repaired on attempt ${ev.attempt} (repairedCalls=${ev.repairedCount}); no retry needed`);
       } else if (ev.type === "exhausted") {
         if (toolStats.lastToolRetry) toolStats.lastToolRetry.outcome = "exhausted";
         log("warn", `zen-multi: tool-call JSON still invalid after ${ev.attempts} attempt(s); handing the last response through`);

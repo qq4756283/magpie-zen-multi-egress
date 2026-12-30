@@ -38,14 +38,19 @@ list of distinct exits turns into several free-tier budgets — the caller only 
   means the address drawn is spent. When it fails that way the same request immediately draws
   again on a new connection (new `ses_`, `keepalive: false`) — no 30s cooldown, no wait — up to
   `freshDrawMax` (default 8, includes the first attempt) consecutive draws within
-  `freshDrawBudgetMs` (default 60000ms from the request start). A 200 returns at once; only the
-  last draw cools the exit. After the draw budget is spent the quota-wait / all-cooling
-  fallback above still applies. Fixed exits (EPG/direct) keep their deweight and are not drawn.
+  `freshDrawBudgetMs` (default 120000ms from the request start). Each draw's wait-to-headers
+  timeout is `freshDrawTimeoutMs` (default 30000ms): a hung draw is cut as a transport failure
+  and the next draw starts immediately, so a slow pool cannot spend the whole budget on one IP.
+  A 200 returns at once; only the last draw cools the exit. After the draw budget is spent the
+  quota-wait / all-cooling fallback above still applies. Fixed exits (EPG/direct) keep their
+  deweight and are not drawn.
 - **Tool-name aliasing** — every agent tool collapses into one OpenCode-shaped `execute` tool
   (the wire shape Zen answers 200). The direct wire mapping (`bash` → `shell`, ...) is an
   opt-in, off by default: Zen's free tier 429s those wire definitions. See "Tool-name aliasing".
 - **Tool-call JSON recovery** — tool-carrying requests are buffered and every tool call's argument
-  JSON is checked; invalid JSON is retried upstream within `toolCallRetryMax` (default 2).
+  JSON is checked; a conservative repair (bare control characters and invalid backslash escapes
+  only) is tried first, and anything still invalid is retried upstream within `toolCallRetryMax`
+  (default 3).
 - **Read-only status UI** — `magpie.page` + a small `127.0.0.1` HTTP server (`GET` only).
 - **Credential-safe** — state file is written atomically with `0600`; labels, specs, errors and
   logs are redacted; options are validated before use.
@@ -77,6 +82,12 @@ magpie plugin options ./zen-multi-egress "$(cat egress.config.json)"
 Copy [`egress.config.example.json`](./egress.config.example.json) to `egress.config.json`
 (gitignored) and pass it with `magpie plugin options`. Every field:
 
+The example ships portable defaults (`freshDrawMax: 8`, `freshDrawBudgetMs: 120000`,
+`freshDrawTimeoutMs: 30000`, `toolCallRetryMax: 3`). The maintainer's local rotating-pool
+config (gitignored, never committed) overrides them to `freshDrawMax: 12`,
+`freshDrawBudgetMs: 150000`, `freshDrawTimeoutMs: 30000`, `maxAttempts: 20`, and
+`maxAttemptsPerGroup: 16`.
+
 | key | default | meaning |
 |---|---|---|
 | `egress` | `["direct"]` | Ordered exit list. A string, or `{ spec, label, fresh, retries }`. `spec` is `direct`, an `http(s)://host:port` proxy URL, or `env` / `env:VAR` (proxy URL read from an environment variable: `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` — also `MAGPIE_`-prefixed). |
@@ -96,9 +107,10 @@ Copy [`egress.config.example.json`](./egress.config.example.json) to `egress.con
 | `quotaRetryThresholdSecs` | `45` | Bounded quota wait: a fresh rotating pool (non-EPG/UR) cooling for at most this many seconds is waited out in the same request (at entry while every exit is cooling, or after a round of only quota 429s) and retried. `0` disables the wait. |
 | `quotaRetryBudgetMs` | `120000` | Whole-request wall-clock budget from the start: bounded waits only run while their cooldowns fit inside it; several short cooldown cycles may be waited through. |
 | `freshDrawMax` | `8` | Fresh rotating pool only (a `fresh` exit not in `EPG*`/`UR-*`): max consecutive new-IP draws on that exit inside one request, counting the first attempt. On a quota 429 or transport error it must be drawn again immediately (new TCP connection, new `ses_`, no cool, no wait). `0` disables the draw budget (legacy `1 + retries` attempts). Range 0–50. |
-| `freshDrawBudgetMs` | `60000` | Wall-clock ceiling from the request start for the fresh draw sequence (0 = no time cap; `freshDrawMax` still bounds it). When it is spent the remaining draws are skipped, the exit cools and the old quota-wait fallback takes over. Range 0–600000. |
-| `timeoutMs` | `0` | Header/connect timeout (ms); cleared as soon as response headers arrive, so it never cuts a streaming body. |
-| `toolCallRetryMax` | `2` | Bounded retries for a tool-carrying response whose tool-call arguments are not valid JSON (0–5): the failed response is discarded and the same request is retried upstream with a fresh `ses_`. 0 = no retry (pass the response through). See "Tool-call JSON validation and retry". |
+| `freshDrawBudgetMs` | `120000` | Wall-clock ceiling from the request start for the fresh draw sequence (0 = no time cap; `freshDrawMax` still bounds it). When it is spent the remaining draws are skipped, the exit cools and the old quota-wait fallback takes over. Range 0–600000. |
+| `freshDrawTimeoutMs` | `30000` | Wait-to-headers timeout for one fresh rotating-pool draw (fresh non-EPG/UR exit). A timed-out draw counts as a transport failure and the next draw starts at once; it never applies to non-fresh exits. Range 5000–120000. |
+| `timeoutMs` | `0` | Header/connect timeout (ms) for non-fresh exits; cleared as soon as response headers arrive, so it never cuts a streaming body. Fresh draws use `freshDrawTimeoutMs` instead. |
+| `toolCallRetryMax` | `3` | Bounded retries for a tool-carrying response whose tool-call arguments are still invalid after the conservative repair (0–8): the failed response is discarded and the same request is retried upstream with a fresh `ses_`. 0 = no retry (pass the response through). See "Tool-call JSON validation and retry". |
 | `stateFile` | `~/.config/magpie/zen-multi-egress-state.json` | State file path; `false` turns it off. |
 | `uiPort` | `14327` | Port of the read-only status UI on `127.0.0.1` (override per user). |
 | `zenToolAliasing` | `{ enabled: true, wireToolName: "execute", debug: false, directToolMapping: false }` | Collapse every agent tool into one OpenCode-shaped `execute` tool before the base plugin sees them (Zen's free tier 429s any non-OpenCode tool name); see "Tool-name aliasing". `wireToolName` must be one of OpenCode's own names except `edit` / `read` (those two trip the base plugin's `REFUSED_WITH_PARAMETERS` rename to `fn_<hash>`). `debug` logs one line per aliased request (off by default). `directToolMapping: true` opts into the direct wire names — off by default because Zen answers them with `429 FreeUsageLimitError`. |
@@ -146,10 +158,18 @@ whole response (the complete SSE stream or the JSON body) before handing it to D
 `tool`/`arguments`). A request without tools is not buffered — its response stays a streaming
 pass-through exactly as before.
 
-- If any tool call's arguments are invalid JSON (e.g. `Unterminated string`, an invalid `\*`
-  escape, a raw newline + XML-ish text), the response is discarded — nothing from the failed
+- Before retrying, a conservative repair is attempted on each tool call's argument JSON:
+  (i) bare control characters inside strings are escaped by JSON rules (`\n`, `\r`, `\t`, …),
+  and (ii) an invalid backslash escape is doubled so the literal backslash is kept (`\*` →
+  `\\*`, `\'` → `\\'`; an invalid `\u` escape is handled the same way). Valid JSON is not
+  touched, `\'` is not special-cased, and the repaired text must `JSON.parse` and still pass
+  the strict `execute` shape check before it can be delivered: `tool` must be a non-empty
+  string and `arguments` must be a non-array object. A missing `arguments` field, or one that
+  is a string, `null`, number or array, is invalid.
+- If the repair fails (e.g. the 19-character `{"tool": "bash">\n` sample, or a raw newline
+  mixed with unescaped XML quotes), the response is discarded — nothing from the failed
   attempt reaches DSH — and the same request is retried upstream with a fresh `ses_`
-  (the normal pool egress/429 logic runs again). `toolCallRetryMax` (default 2, range 0–5) is
+  (the normal pool egress/429 logic runs again). `toolCallRetryMax` (default 3, range 0–8) is
   the retry budget; total tool-level attempts are at most `1 + toolCallRetryMax`.
 - Only the successful attempt's full response (including its `finish_reason`/`usage`) is
   delivered. If the budget is exhausted the last response is handed through unchanged — the
@@ -159,7 +179,7 @@ pass-through exactly as before.
 - A non-2xx response (429/5xx/…) is returned untouched (existing semantics), never treated as
   a tool-call JSON failure. The read honours the request `AbortSignal` (a downstream cancel
   stops the read).
-- The state file gets `toolRetries`, `toolMalformed` and `lastToolRetry`
+- The state file gets `toolRetries`, `toolMalformed`, `toolRepairs` and `lastToolRetry`
   (`{at, attempt, reason, outcome}`), and warn logs say
   `zen-multi: tool-call JSON invalid (attempt N, invalidCalls=K, reason=syntax)` /
   `zen-multi: retrying upstream for tool-call JSON (retry N/M, reason=invalid_json)` /
@@ -236,7 +256,7 @@ See [SECURITY.md](./SECURITY.md) for how to report a problem.
 
 ```sh
 npm run check          # node --check on every source file
-npm test               # node --test test/unit.test.mjs   (89 tests, no network)
+npm test               # node --test test/unit.test.mjs   (97 tests, no network)
 # optional live acceptance (needs a real egress.config.json and a running Magpie gateway):
 bun test/acceptance.mjs
 ```

@@ -36,7 +36,7 @@
       ["cooldownSecs", cfg.cooldownSecs], ["selfCheckMs", cfg.selfCheckMs], ["selfCheckSecs", cfg.selfCheckSecs],
       ["freshCooldownSecs", cfg.freshCooldownSecs], ["timeoutMs", cfg.timeoutMs],
       ["quotaRetryThresholdSecs", cfg.quotaRetryThresholdSecs], ["quotaRetryBudgetMs", cfg.quotaRetryBudgetMs],
-      ["freshDrawMax", cfg.freshDrawMax], ["freshDrawBudgetMs", cfg.freshDrawBudgetMs],
+      ["freshDrawMax", cfg.freshDrawMax], ["freshDrawBudgetMs", cfg.freshDrawBudgetMs], ["freshDrawTimeoutMs", cfg.freshDrawTimeoutMs],
       ["toolCallRetryMax", cfg.toolCallRetryMax], ["zenToolAliasing", cfg.zenToolAliasing ? JSON.stringify(cfg.zenToolAliasing) : null],
     ];
     for (const [k, v] of items) box.append(card(k, v));
@@ -88,7 +88,7 @@
     renderStats(data.stats, data.last);
     if (data.toolResilience) {
       const box = $("stats");
-      for (const [k, v] of [["toolRetries", data.toolResilience.toolRetries], ["toolMalformed", data.toolResilience.toolMalformed],
+      for (const [k, v] of [["toolRetries", data.toolResilience.toolRetries], ["toolMalformed", data.toolResilience.toolMalformed], ["toolRepairs", data.toolResilience.toolRepairs],
         ["lastToolRetry", data.toolResilience.lastToolRetry ? JSON.stringify(data.toolResilience.lastToolRetry) : null]]) box.append(card(k, v));
     }
     renderExits(data.exits || []);

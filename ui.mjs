@@ -92,6 +92,7 @@ export function buildStatus({ statePath = null, options = {}, now = Date.now() }
       quotaRetryBudgetMs: cfg.quotaRetryBudgetMs ?? null,
       freshDrawMax: cfg.freshDrawMax ?? null,
       freshDrawBudgetMs: cfg.freshDrawBudgetMs ?? null,
+      freshDrawTimeoutMs: cfg.freshDrawTimeoutMs ?? null,
       toolCallRetryMax: cfg.toolCallRetryMax ?? null,
       zenToolAliasing: cfg.zenToolAliasing ?? null,
       timeoutMs: cfg.timeoutMs ?? null,
@@ -117,6 +118,7 @@ export function buildStatus({ statePath = null, options = {}, now = Date.now() }
       ? {
           toolRetries: num(state.toolRetries),
           toolMalformed: num(state.toolMalformed),
+          toolRepairs: num(state.toolRepairs),
           lastToolRetry: state.lastToolRetry ?? null,
         }
       : null,
