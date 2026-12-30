@@ -33,6 +33,14 @@ list of distinct exits turns into several free-tier budgets — the caller only 
   same request waits out that short cooldown and retries the pool. Several such waits are
   allowed inside the budget (abortable with the request signal); fixed exits with a quota-429
   streak are deweighted so the wait goes to the fresh pool.
+- **Fresh-IP draw budget** — a fresh rotating pool (a `fresh` exit that is not `EPG*`/`UR-*`,
+  e.g. `pool-a`) is a new address per TCP connection: a quota 429 or transport error only
+  means the address drawn is spent. When it fails that way the same request immediately draws
+  again on a new connection (new `ses_`, `keepalive: false`) — no 30s cooldown, no wait — up to
+  `freshDrawMax` (default 8, includes the first attempt) consecutive draws within
+  `freshDrawBudgetMs` (default 60000ms from the request start). A 200 returns at once; only the
+  last draw cools the exit. After the draw budget is spent the quota-wait / all-cooling
+  fallback above still applies. Fixed exits (EPG/direct) keep their deweight and are not drawn.
 - **Tool-name aliasing** — every agent tool collapses into one OpenCode-shaped `execute` tool
   (the wire shape Zen answers 200). The direct wire mapping (`bash` → `shell`, ...) is an
   opt-in, off by default: Zen's free tier 429s those wire definitions. See "Tool-name aliasing".
@@ -87,6 +95,8 @@ Copy [`egress.config.example.json`](./egress.config.example.json) to `egress.con
 | `freshCooldownSecs` | `0` | Short rest for a fresh pool (non-EPG/UR) after an exhausted 429 / transport; `0` = use `selfCheckSecs`. |
 | `quotaRetryThresholdSecs` | `45` | Bounded quota wait: a fresh rotating pool (non-EPG/UR) cooling for at most this many seconds is waited out in the same request (at entry while every exit is cooling, or after a round of only quota 429s) and retried. `0` disables the wait. |
 | `quotaRetryBudgetMs` | `120000` | Whole-request wall-clock budget from the start: bounded waits only run while their cooldowns fit inside it; several short cooldown cycles may be waited through. |
+| `freshDrawMax` | `8` | Fresh rotating pool only (a `fresh` exit not in `EPG*`/`UR-*`): max consecutive new-IP draws on that exit inside one request, counting the first attempt. On a quota 429 or transport error it must be drawn again immediately (new TCP connection, new `ses_`, no cool, no wait). `0` disables the draw budget (legacy `1 + retries` attempts). Range 0–50. |
+| `freshDrawBudgetMs` | `60000` | Wall-clock ceiling from the request start for the fresh draw sequence (0 = no time cap; `freshDrawMax` still bounds it). When it is spent the remaining draws are skipped, the exit cools and the old quota-wait fallback takes over. Range 0–600000. |
 | `timeoutMs` | `0` | Header/connect timeout (ms); cleared as soon as response headers arrive, so it never cuts a streaming body. |
 | `toolCallRetryMax` | `2` | Bounded retries for a tool-carrying response whose tool-call arguments are not valid JSON (0–5): the failed response is discarded and the same request is retried upstream with a fresh `ses_`. 0 = no retry (pass the response through). See "Tool-call JSON validation and retry". |
 | `stateFile` | `~/.config/magpie/zen-multi-egress-state.json` | State file path; `false` turns it off. |
@@ -192,8 +202,9 @@ also open `http://127.0.0.1:14327/` directly.
 - `GET /api/status` — JSON read from `~/.config/magpie/zen-multi-egress-state.json` plus a
   redacted summary of the options: plugin/version, `status`, `config` (strategy, maxAttempts,
   cooldownSecs, selfCheckMs, freshCooldownSecs, quotaRetryThresholdSecs, quotaRetryBudgetMs,
-  toolCallRetryMax, zenToolAliasing, exit labels), `stats` (total/ok/failed/attempts/fallbacks), `last`
-  (status/ms/attempts/exits/waitedMs/waits), and the exit table
+  freshDrawMax, freshDrawBudgetMs, toolCallRetryMax, zenToolAliasing, exit labels), `stats`
+  (total/ok/failed/attempts/fallbacks), `last`
+  (status/ms/attempts/exits/waitedMs/waits/draws), and the exit table
   (label, redacted spec, fresh/retries, attempts, ok, quota429, quota429Streak, lastOkAt,
   forbidden403, server5xx, transport, other, cooling, cooldownUntil, selfCheckFails, lastStatus,
   redacted lastError, lastAt).
@@ -225,7 +236,7 @@ See [SECURITY.md](./SECURITY.md) for how to report a problem.
 
 ```sh
 npm run check          # node --check on every source file
-npm test               # node --test test/unit.test.mjs   (81 tests, no network)
+npm test               # node --test test/unit.test.mjs   (89 tests, no network)
 # optional live acceptance (needs a real egress.config.json and a running Magpie gateway):
 bun test/acceptance.mjs
 ```
@@ -240,6 +251,9 @@ egress through a small number of real requests, and checks the Magpie gateway wh
 - Retryable statuses: `429`, `403`, `408`, `5xx`, transport errors. `400/404/401` return at once.
 - A 429 cools the exit: non-fresh uses `Retry-After` (else `cooldownSecs`); a fresh exit gets a
   short rest (capped); 403 60s; 5xx 30s; transport `transportCooldownSecs`; success clears it.
+- A fresh rotating pool (`fresh` non-EPG/UR) failing with quota 429 or a transport error draws
+  again at once (new TCP/`ses_`, no wait) while the `freshDrawMax`/`freshDrawBudgetMs` budget
+  lasts; only the last draw of the sequence cools it.
 - All exits cooling → if a fresh rotating pool's cooldown fits `quotaRetryThresholdSecs` and
   `quotaRetryBudgetMs`, wait for it and retry; otherwise an immediate 429 without dialing upstream.
 - A round of only quota 429s with a fresh rotating pool cooling ≤ `quotaRetryThresholdSecs` → wait

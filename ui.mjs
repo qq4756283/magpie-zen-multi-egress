@@ -90,6 +90,8 @@ export function buildStatus({ statePath = null, options = {}, now = Date.now() }
       freshCooldownSecs: cfg.freshCooldownSecs ?? null,
       quotaRetryThresholdSecs: cfg.quotaRetryThresholdSecs ?? null,
       quotaRetryBudgetMs: cfg.quotaRetryBudgetMs ?? null,
+      freshDrawMax: cfg.freshDrawMax ?? null,
+      freshDrawBudgetMs: cfg.freshDrawBudgetMs ?? null,
       toolCallRetryMax: cfg.toolCallRetryMax ?? null,
       zenToolAliasing: cfg.zenToolAliasing ?? null,
       timeoutMs: cfg.timeoutMs ?? null,

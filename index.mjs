@@ -245,7 +245,7 @@ export const ZenMultiPlugin = async (input, options = {}) => {
   // Only pass what the caller set: an explicit undefined would override the
   // pool's defaults ({} spread with undefined = key present, value undefined).
   const picked = {};
-  for (const k of ["strategy", "maxAttempts", "maxAttemptsPerGroup", "retriesPerExit", "cooldownSecs", "transportCooldownSecs", "selfCheckSecs", "selfCheckBackoffSecs", "selfCheckFastBackoffSecs", "selfCheckProbeBackoffSecs", "freshCooldownSecs", "quotaRetryThresholdSecs", "quotaRetryBudgetMs"]) {
+  for (const k of ["strategy", "maxAttempts", "maxAttemptsPerGroup", "retriesPerExit", "cooldownSecs", "transportCooldownSecs", "selfCheckSecs", "selfCheckBackoffSecs", "selfCheckFastBackoffSecs", "selfCheckProbeBackoffSecs", "freshCooldownSecs", "quotaRetryThresholdSecs", "quotaRetryBudgetMs", "freshDrawMax", "freshDrawBudgetMs"]) {
     if (options[k] !== undefined) picked[k] = options[k];
   }
   const pool = new EgressPool(await resolveEnvExits(options.egress), picked);

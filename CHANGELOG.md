@@ -4,6 +4,38 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.3.2] — 2026-12-30
+
+### Added
+
+- `freshDrawMax` (default `8`, `validateOptions` accepts 0–50) and `freshDrawBudgetMs`
+  (default `60000`, accepts 0–600000): the fresh rotating-pool draw budget. A fresh exit that
+  is not `EPG*`/`UR-*` (e.g. `pool-a`) is a new IP per TCP connection, so a quota 429 or
+  a transport error now retries the same exit in the same request immediately — new TCP
+  connection, fresh `ses_`, `keepalive: false`, no cooldown and no wait — up to `freshDrawMax`
+  consecutive draws inside `freshDrawBudgetMs` from the request start. A 200 returns at once;
+  only the last draw of the sequence cools the exit. `freshDrawMax: 0` disables the draw
+  budget (legacy `1 + retries` attempts).
+- The state `last` object now carries `draws` (how many attempts were fresh draws), and the
+  status UI/config summary shows `freshDrawMax` / `freshDrawBudgetMs`.
+- Unit tests for the 7×429 → 8th-draw 200 path (8 attempts, no wait, no cool, a fresh `ses_`
+  per attempt), the transport-error draw, the exhausted-budget 429 + next-retry, the
+  wall-clock budget, AbortSignal, fixed-exit deweighting and the post-draw quota-wait fallback
+  (89 tests total).
+
+### Changed
+
+- Plan generation gives a fresh rotating exit up to `freshDrawMax` tries (instead of
+  `1 + retries`), so the draw budget is not cut by `maxAttemptsPerGroup`/`maxAttempts`; the
+  local config raises `maxAttemptsPerGroup` 8 → 12 and sets `freshDrawMax: 10`,
+  `freshDrawBudgetMs: 90000` for the local rotating-pool setup.
+- After the draw budget is spent, the existing `quotaRetryThresholdSecs` / `quotaRetryBudgetMs`
+  bounded wait, all-cooling entry wait and multi-round wait still apply as the fallback, and a
+  fixed exit with a quota-429 streak is still deweighted to one attempt. No 0.3.1 behaviour
+  changes: single `execute` wire (directToolMapping false), tool-call JSON guard/retry, state
+  0600, redaction, read-only UI on 127.0.0.1:14327, validateOptions, per-attempt `ses_`.
+- `package.json` version `0.3.2`; README and example config updated for the new defaults.
+
 ## [0.3.1] — 2026-12-30
 
 ### Added

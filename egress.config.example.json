@@ -42,6 +42,8 @@
   "freshCooldownSecs": 30,
   "quotaRetryThresholdSecs": 45,
   "quotaRetryBudgetMs": 120000,
+  "freshDrawMax": 8,
+  "freshDrawBudgetMs": 60000,
   "uiPort": 14327,
   "zenToolAliasing": {
     "enabled": true,

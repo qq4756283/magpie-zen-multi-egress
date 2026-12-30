@@ -36,6 +36,7 @@
       ["cooldownSecs", cfg.cooldownSecs], ["selfCheckMs", cfg.selfCheckMs], ["selfCheckSecs", cfg.selfCheckSecs],
       ["freshCooldownSecs", cfg.freshCooldownSecs], ["timeoutMs", cfg.timeoutMs],
       ["quotaRetryThresholdSecs", cfg.quotaRetryThresholdSecs], ["quotaRetryBudgetMs", cfg.quotaRetryBudgetMs],
+      ["freshDrawMax", cfg.freshDrawMax], ["freshDrawBudgetMs", cfg.freshDrawBudgetMs],
       ["toolCallRetryMax", cfg.toolCallRetryMax], ["zenToolAliasing", cfg.zenToolAliasing ? JSON.stringify(cfg.zenToolAliasing) : null],
     ];
     for (const [k, v] of items) box.append(card(k, v));

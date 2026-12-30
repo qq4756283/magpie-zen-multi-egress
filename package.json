@@ -1,6 +1,6 @@
 {
   "name": "magpie-zen-multi-egress",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "OpenCode Zen multi-egress provider for Magpie: keeps the OpenCode 2.2.5 request shape and rotates distinct egress blocks on 429/403/transport failures, turning N clean exit IPs into N free-tier quotas. Adds a read-only local status UI and credential-safe logging.",
   "type": "module",
   "main": "./index.mjs",

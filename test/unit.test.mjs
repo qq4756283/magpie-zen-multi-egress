@@ -58,7 +58,7 @@ test("a direct 429 cools direct and the same request fails over to the next exit
 });
 
 test("all exits 429 returns the last 429, not a 502", async () => {
-  const pool = new EgressPool(["direct", { spec: TRACE, fresh: true, retries: 2 }], { maxAttempts: 6 });
+  const pool = new EgressPool(["direct", { spec: TRACE, fresh: true, retries: 2 }], { maxAttempts: 6, freshDrawMax: 0 });
   const seen = [];
   const res = await pool.run(async (exit) => {
     seen.push(exit.label);
@@ -85,7 +85,7 @@ test("a non-retryable 400 is returned at once without failing over", async () =>
 });
 
 test("a transport error fails over and cools the dead exit", async () => {
-  const pool = new EgressPool([{ spec: "http://127.0.0.1:1", fresh: true }, TRACE], { retriesPerExit: 0 });
+  const pool = new EgressPool([{ spec: "http://127.0.0.1:1", fresh: true }, TRACE], { retriesPerExit: 0, freshDrawMax: 0 });
   const seen = [];
   const res = await pool.run(async (exit) => {
     seen.push(exit.label);
@@ -168,6 +168,7 @@ test("normalizeExits keeps explicit fresh/retries and defaults proxies to fresh"
 test("403 fails over and cools the first exit", async () => {
   const pool = new EgressPool(
     [{ spec: "http://a:1", fresh: true, retries: 0 }, { spec: "http://b:1", fresh: true, retries: 0 }],
+    { freshDrawMax: 0 },
   );
   const seen = [];
   const res = await pool.run(async (exit) => {
@@ -184,6 +185,7 @@ test("403 fails over and cools the first exit", async () => {
 test("5xx fails over to the next exit", async () => {
   const pool = new EgressPool(
     [{ spec: "http://a:1", fresh: true, retries: 0 }, { spec: "http://b:1", fresh: true, retries: 0 }],
+    { freshDrawMax: 0 },
   );
   const seen = [];
   const res = await pool.run(async (exit) => {
@@ -262,6 +264,7 @@ test("the header timeout aborts a request that never returns headers", async () 
 test("exhausted pool's 429 retry-after is the earliest exit cooldown, not the last upstream window", async () => {
   const pool = new EgressPool(
     [{ spec: "http://a:1", fresh: true, retries: 0 }, { spec: "http://b:1", fresh: true, retries: 0 }],
+    { freshDrawMax: 0 },
   );
   const res = await pool.run(async () => reply(429, { retryAfter: 3600 }));
   assert.equal(res.status, 429);
@@ -394,7 +397,7 @@ test("failover budget: pool-a 429/transport reaches the EPG group by attempt 3",
     { spec: "http://e2:1", label: "EPG-SG-B", fresh: true, retries: 1 },
     "direct",
   ];
-  const opts = { maxAttempts: 16, maxAttemptsPerGroup: 8 };
+  const opts = { maxAttempts: 16, maxAttemptsPerGroup: 8, freshDrawMax: 0 };
 
   const pool = new EgressPool(egress, opts);
   const seen = [];
@@ -522,7 +525,7 @@ test("attemptSessionHeaders overwrites all four session headers with one attempt
 });
 
 test("fresh pool short rest expires: the next request retries it without a self-check", async () => {
-  const pool = new EgressPool([{ spec: TRACE, fresh: true, retries: 1 }], { freshCooldownSecs: 30, quotaRetryThresholdSecs: 0 });
+  const pool = new EgressPool([{ spec: TRACE, fresh: true, retries: 1 }], { freshCooldownSecs: 30, quotaRetryThresholdSecs: 0, freshDrawMax: 0 });
   let calls = 0;
   const first = await pool.run(async () => { calls++; return reply(429, { retryAfter: 3600 }); });
   assert.equal(first.status, 429);
@@ -780,7 +783,7 @@ test("bounded quota wait: all 429, fresh pool cooling 30s -> wait -> retry -> 20
   const slept = [];
   const pool = new EgressPool(
     [{ spec: TRACE, label: "pool-a", fresh: true, retries: 1 }],
-    { freshCooldownSecs: 30, quotaRetryThresholdSecs: 45, quotaRetryBudgetMs: 60000, sleep: async (ms) => slept.push(ms) },
+    { freshCooldownSecs: 30, quotaRetryThresholdSecs: 45, quotaRetryBudgetMs: 60000, freshDrawMax: 0, sleep: async (ms) => slept.push(ms) },
   );
   let calls = 0;
   const res = await pool.run(async () => (++calls <= 2 ? reply(429, { retryAfter: 60 }) : reply(200)));
@@ -817,7 +820,7 @@ test("bounded quota wait boundaries: cooldown beyond threshold or no fresh exit 
 test("bounded quota wait: a short budget is not waited; multi-round waits stop at the budget with 429", async () => {
   const slept = [];
   const noBudget = new EgressPool([{ spec: TRACE, label: "pool-a", fresh: true, retries: 1 }], {
-    freshCooldownSecs: 30, quotaRetryThresholdSecs: 45, quotaRetryBudgetMs: 1000, sleep: async (ms) => slept.push(ms),
+    freshCooldownSecs: 30, quotaRetryThresholdSecs: 45, quotaRetryBudgetMs: 1000, freshDrawMax: 0, sleep: async (ms) => slept.push(ms),
   });
   let a = 0;
   const r1 = await noBudget.run(async () => { a++; return reply(429, { retryAfter: 60 }); });
@@ -831,7 +834,7 @@ test("bounded quota wait: a short budget is not waited; multi-round waits stop a
   try {
     const waited = [];
     const p = new EgressPool([{ spec: TRACE, label: "pool-a", fresh: true, retries: 1 }], {
-      freshCooldownSecs: 30, quotaRetryThresholdSecs: 45, quotaRetryBudgetMs: 60000,
+      freshCooldownSecs: 30, quotaRetryThresholdSecs: 45, quotaRetryBudgetMs: 60000, freshDrawMax: 0,
       sleep: async (ms) => { waited.push(ms); clock += ms; },
     });
     let b = 0;
@@ -859,7 +862,7 @@ test("quota-429 deweight: a sticky fixed exit gets one attempt and the fresh poo
   const slept = [];
   const pool = new EgressPool(egress, {
     freshCooldownSecs: 30, quotaRetryThresholdSecs: 45, quotaRetryBudgetMs: 60000,
-    maxAttempts: 16, maxAttemptsPerGroup: 8, sleep: async (ms) => slept.push(ms),
+    maxAttempts: 16, maxAttemptsPerGroup: 8, freshDrawMax: 0, sleep: async (ms) => slept.push(ms),
   });
   const ex = (l) => pool.exits.find((e) => e.label === l);
   for (const [label, n] of [["EPG-SG-A", 6], ["EPG-SG-B", 6], ["direct", 3], ["pool-a", 4]]) ex(label).quota429Streak = n;
@@ -896,7 +899,7 @@ test("05:06 shape: 7 attempts 22.8s all 429 -> deweight + bounded wait -> 200 wi
     const slept = [];
     const pool = new EgressPool(egress, {
       freshCooldownSecs: 30, quotaRetryThresholdSecs: 45, quotaRetryBudgetMs: 60000,
-      maxAttempts: 16, maxAttemptsPerGroup: 8, sleep: async (ms) => { slept.push(ms); clock += ms; },
+      maxAttempts: 16, maxAttemptsPerGroup: 8, freshDrawMax: 0, sleep: async (ms) => { slept.push(ms); clock += ms; },
     });
     const ex = (l) => pool.exits.find((e) => e.label === l);
     for (const [label, n] of [["EPG-SG-A", 6], ["EPG-SG-B", 6], ["direct", 3], ["pool-a", 4]]) ex(label).quota429Streak = n;
@@ -1014,7 +1017,7 @@ test("multi-round quota wait: two short cooldowns are waited through and the req
   try {
     const slept = [];
     const pool = new EgressPool([{ spec: TRACE, label: "pool-a", fresh: true, retries: 1 }], {
-      freshCooldownSecs: 30, quotaRetryThresholdSecs: 45, quotaRetryBudgetMs: 120000,
+      freshCooldownSecs: 30, quotaRetryThresholdSecs: 45, quotaRetryBudgetMs: 120000, freshDrawMax: 0,
       sleep: async (ms) => { slept.push(ms); clock += ms; },
     });
     let calls = 0;
@@ -1064,7 +1067,7 @@ test("2026-12-29 06:54 shape: pool-a 429 cycles until 06:56:21 recovery -> 200 w
     const slept = [];
     const pool = new EgressPool(egress, {
       freshCooldownSecs: 30, quotaRetryThresholdSecs: 45,
-      maxAttempts: 16, maxAttemptsPerGroup: 8,
+      maxAttempts: 16, maxAttemptsPerGroup: 8, freshDrawMax: 0,
       sleep: async (ms) => { slept.push(ms); clock += ms; },
     });
     const ex = (l) => pool.exits.find((e) => e.label === l);
@@ -1548,4 +1551,154 @@ test("status API exposes toolResilience counters from the state file", () => {
     assert.equal(d.config.toolCallRetryMax, 2);
     assert.deepEqual(d.toolResilience, { toolRetries: 3, toolMalformed: 1, lastToolRetry: { at: "2026-01-01T00:00:00.000Z", attempt: 1, reason: "invalid_json", outcome: "recovered" } });
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("fresh draw: 7 quota 429s then a 200 on the 8th new-IP draw, no wait, no cool", async () => {
+  const slept = [];
+  const pool = new EgressPool(
+    [{ spec: TRACE, label: "pool-a", fresh: true, retries: 1 }],
+    { freshDrawMax: 8, freshDrawBudgetMs: 60000, freshCooldownSecs: 30, quotaRetryThresholdSecs: 45, quotaRetryBudgetMs: 120000, sleep: async (ms) => slept.push(ms) },
+  );
+  let calls = 0;
+  const sessions = [];
+  const res = await pool.run(async () => {
+    calls++;
+    sessions.push(attemptSessionID());
+    return calls < 8 ? reply(429, { retryAfter: 60 }) : reply(200);
+  });
+  assert.equal(res.status, 200);
+  assert.equal(calls, 8, "7 quota 429 draws + the 8th successful draw in one request");
+  const s = pool.snapshot();
+  assert.equal(s.stats.attempts, 8);
+  assert.equal(s.stats.fallbacks, 1);
+  assert.equal(s.last.attempts, 8);
+  assert.equal(s.last.draws, 8);
+  assert.equal(s.last.waitedMs, undefined, "no waited time during the draw sequence");
+  assert.equal(slept.length, 0, "no sleep between draws");
+  assert.equal(s.last.waits, undefined);
+  assert.equal(s.exits[0].quota429, 7);
+  assert.equal(s.exits[0].ok, 1);
+  assert.equal(s.exits[0].cooling, false);
+  assert.equal(s.exits[0].cooldownUntil, null);
+  assert.equal(new Set(sessions).size, 8, "every attempt gets a fresh attempt session id");
+});
+
+test("fresh draw: transport errors also draw a new IP without cooling or waiting", async () => {
+  const pool = new EgressPool(
+    [{ spec: TRACE, label: "pool-a", fresh: true, retries: 1 }],
+    { freshDrawMax: 4, freshDrawBudgetMs: 60000, freshCooldownSecs: 30, quotaRetryThresholdSecs: 0 },
+  );
+  let calls = 0;
+  const res = await pool.run(async () => {
+    calls++;
+    if (calls < 4) throw new Error("ECONNRESET");
+    return reply(200);
+  });
+  assert.equal(res.status, 200);
+  assert.equal(calls, 4);
+  assert.equal(pool.snapshot().last.draws, 4);
+  assert.equal(pool.snapshot().exits[0].transport, 3);
+  assert.equal(pool.snapshot().exits[0].cooling, false);
+});
+
+test("freshDrawMax/freshDrawBudgetMs: defaults and validateOptions range", () => {
+  const pool = new EgressPool(["direct"]);
+  assert.equal(pool.options.freshDrawMax, 8);
+  assert.equal(pool.options.freshDrawBudgetMs, 60000);
+  assert.deepEqual(validateOptions({ freshDrawMax: 8, freshDrawBudgetMs: 60000 }), []);
+  assert.match(validateOptions({ freshDrawMax: -1 }).join(" "), /freshDrawMax must be a number in \[0, 50\]/);
+  assert.match(validateOptions({ freshDrawMax: 51 }).join(" "), /freshDrawMax must be a number in \[0, 50\]/);
+  assert.match(validateOptions({ freshDrawMax: "8" }).join(" "), /freshDrawMax must be a number in \[0, 50\]/);
+  assert.match(validateOptions({ freshDrawBudgetMs: 600001 }).join(" "), /freshDrawBudgetMs must be a number in \[0, 600000\]/);
+  assert.match(validateOptions({ freshDrawBudgetMs: -1 }).join(" "), /freshDrawBudgetMs must be a number in \[0, 600000\]/);
+});
+
+test("fresh draw budget exhausted: bounded 429 with correct next-retry, no wait/no infinite loop", async () => {
+  const slept = [];
+  const pool = new EgressPool(
+    [{ spec: TRACE, label: "pool-a", fresh: true, retries: 1 }],
+    { freshDrawMax: 5, freshDrawBudgetMs: 60000, freshCooldownSecs: 30, quotaRetryThresholdSecs: 0, sleep: async (ms) => slept.push(ms) },
+  );
+  let calls = 0;
+  const res = await pool.run(async () => { calls++; return reply(429, { retryAfter: 60 }); });
+  assert.equal(res.status, 429, "no fake 200 when every draw is a 429");
+  assert.equal(calls, 5, "exactly freshDrawMax attempts, then it stops");
+  const s = pool.snapshot();
+  assert.equal(s.stats.attempts, 5);
+  assert.equal(s.last.draws, 5);
+  assert.equal(s.exits[0].cooling, true);
+  const ra = Number(res.headers.get("retry-after"));
+  assert.ok(ra >= 29 && ra <= 30, `next-retry is the fresh short cooldown, got ${ra}s`);
+  assert.match((await res.json()).error.message, /all egresses exhausted/);
+  assert.equal(slept.length, 0);
+});
+
+test("fresh draw wall-clock budget: stops drawing when freshDrawBudgetMs is spent", async () => {
+  const realNow = Date.now;
+  const t0 = 1_800_000_000_000;
+  let clock = t0;
+  Date.now = () => clock;
+  try {
+    const pool = new EgressPool(
+      [{ spec: TRACE, label: "pool-a", fresh: true, retries: 1 }],
+      { freshDrawMax: 50, freshDrawBudgetMs: 1000, freshCooldownSecs: 30, quotaRetryThresholdSecs: 0 },
+    );
+    let calls = 0;
+    const res = await pool.run(async () => { calls++; clock += 400; return reply(429, { retryAfter: 60 }); });
+    assert.equal(res.status, 429);
+    assert.equal(calls, 3, "attempts start at 0/400/800ms; the one at 1200ms is past the 1000ms budget");
+    assert.equal(pool.snapshot().last.draws, 3);
+    assert.equal(pool.snapshot().exits[0].cooling, true);
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test("fresh draw responds to AbortSignal", async () => {
+  const ac = new AbortController();
+  const pool = new EgressPool(
+    [{ spec: TRACE, label: "pool-a", fresh: true, retries: 1 }],
+    { freshDrawMax: 50, freshDrawBudgetMs: 60000 },
+  );
+  let calls = 0;
+  await assert.rejects(
+    pool.run(async () => { calls++; ac.abort(); return reply(429, { retryAfter: 60 }); }, { signal: ac.signal }),
+    (e) => e?.name === "AbortError",
+  );
+  assert.equal(calls, 1, "the aborted draw stops before the next attempt");
+});
+
+test("fresh draw leaves a quota-429-streaked fixed exit deweighted to one attempt", async () => {
+  const pool = new EgressPool(
+    [{ spec: "http://p:1", label: "pool-a", fresh: true, retries: 1 }, "direct"],
+    { freshDrawMax: 8, freshDrawBudgetMs: 60000, freshCooldownSecs: 30, quotaRetryThresholdSecs: 0 },
+  );
+  pool.exits[1].quota429Streak = 5;
+  const seen = [];
+  const res = await pool.run(async (exit) => { seen.push(exit.label); return reply(429, { retryAfter: 60 }); });
+  assert.equal(res.status, 429);
+  assert.deepEqual(seen, [...Array(8).fill("pool-a"), "direct"]);
+  assert.equal(pool.exits[1].attempts, 1, "the fixed exit is still deweighted to one attempt");
+});
+
+test("after the fresh draw budget is spent the old bounded quota wait still recovers", async () => {
+  const realNow = Date.now;
+  let clock = 1_800_000_000_000;
+  Date.now = () => clock;
+  try {
+    const slept = [];
+    const pool = new EgressPool(
+      [{ spec: TRACE, label: "pool-a", fresh: true, retries: 1 }],
+      { freshDrawMax: 8, freshDrawBudgetMs: 60000, freshCooldownSecs: 30, quotaRetryThresholdSecs: 45, quotaRetryBudgetMs: 120000,
+        sleep: async (ms) => { slept.push(ms); clock += ms; } },
+    );
+    let calls = 0;
+    const res = await pool.run(async () => (++calls <= 8 ? reply(429, { retryAfter: 60 }) : reply(200)));
+    assert.equal(res.status, 200);
+    assert.equal(calls, 9, "8 draws then one wait-retry");
+    assert.deepEqual(slept, [30000]);
+    assert.equal(pool.snapshot().last.waits, 1);
+  } finally {
+    Date.now = realNow;
+  }
 });
