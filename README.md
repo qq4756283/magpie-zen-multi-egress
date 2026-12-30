@@ -33,6 +33,11 @@ list of distinct exits turns into several free-tier budgets — the caller only 
   same request waits out that short cooldown and retries the pool. Several such waits are
   allowed inside the budget (abortable with the request signal); fixed exits with a quota-429
   streak are deweighted so the wait goes to the fresh pool.
+- **Tool-name aliasing** — every agent tool collapses into one OpenCode-shaped `execute` tool
+  (the wire shape Zen answers 200). The direct wire mapping (`bash` → `shell`, ...) is an
+  opt-in, off by default: Zen's free tier 429s those wire definitions. See "Tool-name aliasing".
+- **Tool-call JSON recovery** — tool-carrying requests are buffered and every tool call's argument
+  JSON is checked; invalid JSON is retried upstream within `toolCallRetryMax` (default 2).
 - **Read-only status UI** — `magpie.page` + a small `127.0.0.1` HTTP server (`GET` only).
 - **Credential-safe** — state file is written atomically with `0600`; labels, specs, errors and
   logs are redacted; options are validated before use.
@@ -83,9 +88,10 @@ Copy [`egress.config.example.json`](./egress.config.example.json) to `egress.con
 | `quotaRetryThresholdSecs` | `45` | Bounded quota wait: a fresh rotating pool (non-EPG/UR) cooling for at most this many seconds is waited out in the same request (at entry while every exit is cooling, or after a round of only quota 429s) and retried. `0` disables the wait. |
 | `quotaRetryBudgetMs` | `120000` | Whole-request wall-clock budget from the start: bounded waits only run while their cooldowns fit inside it; several short cooldown cycles may be waited through. |
 | `timeoutMs` | `0` | Header/connect timeout (ms); cleared as soon as response headers arrive, so it never cuts a streaming body. |
+| `toolCallRetryMax` | `2` | Bounded retries for a tool-carrying response whose tool-call arguments are not valid JSON (0–5): the failed response is discarded and the same request is retried upstream with a fresh `ses_`. 0 = no retry (pass the response through). See "Tool-call JSON validation and retry". |
 | `stateFile` | `~/.config/magpie/zen-multi-egress-state.json` | State file path; `false` turns it off. |
 | `uiPort` | `14327` | Port of the read-only status UI on `127.0.0.1` (override per user). |
-| `zenToolAliasing` | `{ enabled: true, wireToolName: "execute", debug: false }` | Collapse the agent's tools into one OpenCode-shaped `execute` tool before the base plugin sees them (Zen's free tier 429s any non-OpenCode tool name); see "Tool-name aliasing". `wireToolName` must be one of OpenCode's own names except `edit` / `read` (those two trip the base plugin's `REFUSED_WITH_PARAMETERS` rename to `fn_<hash>`). `debug` logs one line per aliased request (off by default). |
+| `zenToolAliasing` | `{ enabled: true, wireToolName: "execute", debug: false, directToolMapping: false }` | Collapse every agent tool into one OpenCode-shaped `execute` tool before the base plugin sees them (Zen's free tier 429s any non-OpenCode tool name); see "Tool-name aliasing". `wireToolName` must be one of OpenCode's own names except `edit` / `read` (those two trip the base plugin's `REFUSED_WITH_PARAMETERS` rename to `fn_<hash>`). `debug` logs one line per aliased request (off by default). `directToolMapping: true` opts into the direct wire names — off by default because Zen answers them with `429 FreeUsageLimitError`. |
 
 ### Tool-name aliasing (`zenToolAliasing`)
 
@@ -109,7 +115,46 @@ rewritten before the base plugin sees it:
   Tool-call-free responses, non-2xx responses and errors pass through untouched.
 - requests without `tools` are not rewritten (no behavioural change).
 
-`debug: true` logs `zen-multi: aliased N agent tool(s) to execute` per request; off by default.
+`directToolMapping: true` (default **false**) opts into the direct wire mapping: the 11 common
+DSH tools go straight to an OpenCode name — `bash` → `shell` (parameters unchanged), `write` →
+`write`, `glob` → `glob`, `grep` → `grep`, `skill` → `skill`, `subagent` → `subagent`,
+`web_search` → `websearch`, `web_fetch` → `webfetch`, `ask_user_question` → `question`,
+`read` → `read` (`file_path` → `path`), `edit` → `edit` (`old_string` → `old_text`,
+`new_string` → `new_text`) — and the rest stay in `execute`. It is off because Zen's free tier
+answers those direct wire definitions with `429 FreeUsageLimitError`: a same-minute A/B on
+2026-12-30 (tools=[terminal] → execute → 200 vs tools=[bash] → shell → 429) switched the default
+back to the single `execute` + the base plugin's 5 placeholders.
+
+`debug: true` logs `zen-multi: aliased N agent tool(s): D direct, W wrapped -> execute` per
+request; off by default.
+
+### Tool-call JSON validation and retry (`toolCallRetryMax`)
+
+A request that carries tools (i.e. one that was aliased) is **buffered**: the plugin reads the
+whole response (the complete SSE stream or the JSON body) before handing it to DSH, so it can
+`JSON.parse` every tool call's argument string (and check an `execute` wrapper is an object with
+`tool`/`arguments`). A request without tools is not buffered — its response stays a streaming
+pass-through exactly as before.
+
+- If any tool call's arguments are invalid JSON (e.g. `Unterminated string`, an invalid `\*`
+  escape, a raw newline + XML-ish text), the response is discarded — nothing from the failed
+  attempt reaches DSH — and the same request is retried upstream with a fresh `ses_`
+  (the normal pool egress/429 logic runs again). `toolCallRetryMax` (default 2, range 0–5) is
+  the retry budget; total tool-level attempts are at most `1 + toolCallRetryMax`.
+- Only the successful attempt's full response (including its `finish_reason`/`usage`) is
+  delivered. If the budget is exhausted the last response is handed through unchanged — the
+  same error behaviour DSH saw before (no fake success); `toolMalformed` counts it.
+- A mid-reply read error (`ECONNRESET` / premature stream end) during the buffered read uses
+  the same budget.
+- A non-2xx response (429/5xx/…) is returned untouched (existing semantics), never treated as
+  a tool-call JSON failure. The read honours the request `AbortSignal` (a downstream cancel
+  stops the read).
+- The state file gets `toolRetries`, `toolMalformed` and `lastToolRetry`
+  (`{at, attempt, reason, outcome}`), and warn logs say
+  `zen-multi: tool-call JSON invalid (attempt N, invalidCalls=K, reason=syntax)` /
+  `zen-multi: retrying upstream for tool-call JSON (retry N/M, reason=invalid_json)` /
+  `... retry succeeded after N attempt(s)` / `... still invalid after N attempt(s); handing the
+  last response through`. They never include the argument text or a token.
 
 ### Egress fields
 
@@ -147,7 +192,7 @@ also open `http://127.0.0.1:14327/` directly.
 - `GET /api/status` — JSON read from `~/.config/magpie/zen-multi-egress-state.json` plus a
   redacted summary of the options: plugin/version, `status`, `config` (strategy, maxAttempts,
   cooldownSecs, selfCheckMs, freshCooldownSecs, quotaRetryThresholdSecs, quotaRetryBudgetMs,
-  exit labels), `stats` (total/ok/failed/attempts/fallbacks), `last`
+  toolCallRetryMax, zenToolAliasing, exit labels), `stats` (total/ok/failed/attempts/fallbacks), `last`
   (status/ms/attempts/exits/waitedMs/waits), and the exit table
   (label, redacted spec, fresh/retries, attempts, ok, quota429, quota429Streak, lastOkAt,
   forbidden403, server5xx, transport, other, cooling, cooldownUntil, selfCheckFails, lastStatus,
@@ -180,7 +225,7 @@ See [SECURITY.md](./SECURITY.md) for how to report a problem.
 
 ```sh
 npm run check          # node --check on every source file
-npm test               # node --test test/unit.test.mjs   (66 tests, no network)
+npm test               # node --test test/unit.test.mjs   (81 tests, no network)
 # optional live acceptance (needs a real egress.config.json and a running Magpie gateway):
 bun test/acceptance.mjs
 ```

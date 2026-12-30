@@ -25,6 +25,7 @@
   "cooldownSecs": 300,
   "transportCooldownSecs": 20,
   "timeoutMs": 60000,
+  "toolCallRetryMax": 2,
   "selfCheckSecs": 300,
   "selfCheckMs": 60000,
   "selfCheckBackoffSecs": [
@@ -45,6 +46,7 @@
   "zenToolAliasing": {
     "enabled": true,
     "wireToolName": "execute",
-    "debug": false
+    "debug": false,
+    "directToolMapping": false
   }
 }

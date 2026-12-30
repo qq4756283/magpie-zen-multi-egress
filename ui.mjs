@@ -90,6 +90,7 @@ export function buildStatus({ statePath = null, options = {}, now = Date.now() }
       freshCooldownSecs: cfg.freshCooldownSecs ?? null,
       quotaRetryThresholdSecs: cfg.quotaRetryThresholdSecs ?? null,
       quotaRetryBudgetMs: cfg.quotaRetryBudgetMs ?? null,
+      toolCallRetryMax: cfg.toolCallRetryMax ?? null,
       zenToolAliasing: cfg.zenToolAliasing ?? null,
       timeoutMs: cfg.timeoutMs ?? null,
       exits: egress.map((raw) => {
@@ -109,6 +110,13 @@ export function buildStatus({ statePath = null, options = {}, now = Date.now() }
     },
     stats: state?.stats
       ? { total: num(state.stats.total), ok: num(state.stats.ok), failed: num(state.stats.failed), attempts: num(state.stats.attempts), fallbacks: num(state.stats.fallbacks) }
+      : null,
+    toolResilience: state
+      ? {
+          toolRetries: num(state.toolRetries),
+          toolMalformed: num(state.toolMalformed),
+          lastToolRetry: state.lastToolRetry ?? null,
+        }
       : null,
     last: state?.last
       ? {

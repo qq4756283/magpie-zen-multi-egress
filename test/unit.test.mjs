@@ -4,9 +4,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { EgressPool, OPENCODE_TOOLS, normalizeExits, redactSpec, redactText, validateOptions, writeStateFile } from "../lib/egress.mjs";
-import { DEFAULT_TOOL_ALIASING, resolveToolAliasing, rewriteToolRequest, unwrapToolResponse } from "../lib/tool-aliasing.mjs";
+import { DEFAULT_TOOL_ALIASING, DEFAULT_TOOL_CALL_RETRY_MAX, DIRECT_TOOL_MAP, guardToolResponse, inspectToolResponse, resolveToolAliasing, rewriteToolRequest, transformBufferedToolResponse, collectToolCalls, unwrapToolResponse } from "../lib/tool-aliasing.mjs";
 import { fetchWithHeaderTimeout, resolveEnvExits, envExitProxy, selfCheckBody, attemptSessionID, attemptSessionHeaders } from "../index.mjs";
-import { startUiServer } from "../ui.mjs";
+import { buildStatus, startUiServer } from "../ui.mjs";
 
 const reply = (status, { retryAfter, body = "{}" } = {}) => new Response(body, {
   status,
@@ -1137,7 +1137,7 @@ const dshTool = (name) => ({
   },
 });
 
-test("tool aliasing: 51 agent tools + history collapse to one OpenCode execute tool", () => {
+test("tool aliasing: default 51 agent tools collapse into one execute (direct mapping off)", () => {
   const tools = Array.from({ length: 51 }, (_, i) => dshTool(`agent_tool_${i}`));
   tools[3] = { type: "function", function: { name: "edit", description: "Edit", parameters: { type: "object", properties: { file_path: { type: "string" }, old_string: { type: "string" }, new_string: { type: "string" } } } } };
   tools[7] = { type: "function", function: { name: "read", description: "Read", parameters: { type: "object", properties: { file_path: { type: "string" }, offset: { type: "number" }, limit: { type: "number" } } } } };
@@ -1159,20 +1159,17 @@ test("tool aliasing: 51 agent tools + history collapse to one OpenCode execute t
   const out = rewriteToolRequest(JSON.stringify(body), DEFAULT_TOOL_ALIASING);
   assert.equal(out.aliased, true);
   assert.equal(out.toolCount, 51);
+  assert.equal(out.directToolCount, 0);
+  assert.equal(out.wrappedToolCount, 51);
   const rewritten = JSON.parse(out.body);
-  assert.equal(rewritten.tools.length, 1);
-  assert.equal(rewritten.tools[0].function.name, "execute");
+  assert.deepEqual(rewritten.tools.map((tool) => tool.function.name), ["execute"]);
   assert.ok(OPENCODE_TOOLS.has(rewritten.tools[0].function.name));
-  assert.deepEqual(Object.keys(rewritten.tools[0].function.parameters.properties).sort(), ["arguments", "tool"]);
-  assert.equal(rewritten.tools[0].function.parameters.properties.tool.enum.length, 51);
-  assert.match(rewritten.tools[0].function.description, /agent_tool_50/);
-  assert.match(rewritten.tools[0].function.description, /old_string/);
-  for (const tool of rewritten.tools) {
-    assert.ok(OPENCODE_TOOLS.has(tool.function.name), `${tool.function.name} is an OpenCode tool name`);
-    const props = Object.keys(tool.function.parameters?.properties ?? {});
-    assert.ok(tool.function.name !== "edit" || !(props.includes("old_string") && props.includes("new_string")));
-    assert.ok(tool.function.name !== "read" || !["file_path", "offset", "limit"].every((key) => props.includes(key)));
-  }
+  const exec = rewritten.tools[0];
+  assert.deepEqual(Object.keys(exec.function.parameters.properties).sort(), ["arguments", "tool"]);
+  assert.equal(exec.function.parameters.properties.tool.enum.length, 51);
+  assert.ok(exec.function.parameters.properties.tool.enum.includes("edit"));
+  assert.ok(exec.function.parameters.properties.tool.enum.includes("read"));
+  assert.match(exec.function.description, /agent_tool_50/);
   assert.equal(rewritten.tool_choice.function.name, "execute");
   const [call1, call2] = rewritten.messages[2].tool_calls;
   assert.equal(call1.id, "call_1");
@@ -1273,12 +1270,282 @@ test("tool aliasing: an SSE body error propagates unchanged (no swallowed AbortE
 });
 
 test("tool aliasing: options defaults and validateOptions reject bad values", () => {
-  assert.deepEqual(resolveToolAliasing({}), { enabled: true, wireToolName: "execute", debug: false });
+  assert.deepEqual(resolveToolAliasing({}), { enabled: true, wireToolName: "execute", debug: false, directToolMapping: false });
+  assert.equal(resolveToolAliasing({ zenToolAliasing: { directToolMapping: true } }).directToolMapping, true);
   assert.deepEqual(validateOptions({ zenToolAliasing: { enabled: true, wireToolName: "execute", debug: false } }), []);
   assert.deepEqual(validateOptions({ zenToolAliasing: { enabled: false } }), []);
+  assert.deepEqual(validateOptions({ zenToolAliasing: { directToolMapping: false } }), []);
+  assert.deepEqual(validateOptions({ zenToolAliasing: { directToolMapping: true } }), []);
   assert.match(validateOptions({ zenToolAliasing: "yes" }).join(" "), /zenToolAliasing must be an object/);
   assert.match(validateOptions({ zenToolAliasing: { enabled: "yes" } }).join(" "), /zenToolAliasing\.enabled must be a boolean/);
   assert.match(validateOptions({ zenToolAliasing: { debug: 1 } }).join(" "), /zenToolAliasing\.debug must be a boolean/);
+  assert.match(validateOptions({ zenToolAliasing: { directToolMapping: "yes" } }).join(" "), /zenToolAliasing\.directToolMapping must be a boolean/);
   assert.match(validateOptions({ zenToolAliasing: { wireToolName: "edit" } }).join(" "), /zenToolAliasing\.wireToolName must be one of/);
   assert.match(validateOptions({ zenToolAliasing: { wireToolName: "fn_deadbeef" } }).join(" "), /zenToolAliasing\.wireToolName must be one of/);
+});
+
+
+// ---- direct tool mapping + tool-call JSON recovery (2026-12-29 wi-tool-json-resilience)
+
+const DSH_51_TOOL_NAMES = ["advanced_search", "ask_user_question", "bash", "cache_search", "create_goal", "create_worktree", "domain_search", "edit", "file_search", "free_search_test", "get_goal", "glob", "grep", "image_search", "job_kill", "job_list", "job_output", "list_agents", "list_subagent_models", "multi_search", "parallel_fetch", "platform_search", "plugin_manager", "present", "read", "read_image", "research", "run_dashboard", "schedule_create", "schedule_edit", "schedule_list", "schedule_view", "scholar_citations", "scholar_fulltext", "send_message", "skill", "subagent", "subagent_fork", "terminal", "todo_write", "tool_search", "tunnel", "update_goal", "video_search", "wait_agent", "weather", "web_fetch", "web_search", "workflow", "working_directory", "write"];
+
+test("tool aliasing: default 51 DSH tools rewrite to a single execute whose catalog/enum cover all 51", () => {
+  const tools = DSH_51_TOOL_NAMES.map((name) => ({ type: "function", function: { name, description: `DSH ${name} tool`, parameters: { type: "object", properties: { value: { type: "string" } } } } }));
+  const body = {
+    model: "m",
+    messages: [
+      { role: "user", content: "hi" },
+      { role: "assistant", content: null, tool_calls: [
+        { id: "c1", type: "function", function: { name: "bash", arguments: '{"command":"pwd"}' } },
+        { id: "c2", type: "function", function: { name: "read", arguments: '{"file_path":"a"}' } },
+      ] },
+      { role: "tool", tool_call_id: "c1", content: "ok" },
+    ],
+    tools,
+    tool_choice: { type: "function", function: { name: "bash" } },
+  };
+  const out = rewriteToolRequest(JSON.stringify(body), DEFAULT_TOOL_ALIASING);
+  assert.equal(out.aliased, true);
+  assert.equal(out.directToolCount, 0);
+  assert.equal(out.wrappedToolCount, 51);
+  const r = JSON.parse(out.body);
+  assert.deepEqual(r.tools.map((t) => t.function.name), ["execute"]);
+  const exec = r.tools[0];
+  assert.ok(OPENCODE_TOOLS.has(exec.function.name));
+  assert.equal(exec.function.parameters.properties.tool.enum.length, 51);
+  assert.deepEqual([...exec.function.parameters.properties.tool.enum].sort(), [...DSH_51_TOOL_NAMES].sort());
+  for (const name of DSH_51_TOOL_NAMES) assert.ok(exec.function.description.includes(name), `${name} in catalog`);
+  assert.equal(r.tool_choice.function.name, "execute");
+  for (const call of r.messages[1].tool_calls) assert.equal(call.function.name, "execute");
+  assert.deepEqual(JSON.parse(r.messages[1].tool_calls[0].function.arguments), { tool: "bash", arguments: { command: "pwd" } });
+  assert.deepEqual(JSON.parse(r.messages[1].tool_calls[1].function.arguments), { tool: "read", arguments: { file_path: "a" } });
+});
+
+test("tool aliasing: directToolMapping=true is the opt-in 11 direct wire tools + execute (40) shape", () => {
+  const tools = DSH_51_TOOL_NAMES.map((name) => ({ type: "function", function: { name, description: `DSH ${name} tool`, parameters: { type: "object", properties: { value: { type: "string" } } } } }));
+  const out = rewriteToolRequest(JSON.stringify({ model: "m", messages: [], tools }), { ...DEFAULT_TOOL_ALIASING, directToolMapping: true });
+  assert.equal(out.aliased, true);
+  assert.equal(out.directToolCount, 11);
+  assert.equal(out.wrappedToolCount, 40);
+  const r = JSON.parse(out.body);
+  for (const tool of r.tools) {
+    assert.ok(OPENCODE_TOOLS.has(tool.function.name), `${tool.function.name} is an OpenCode tool name`);
+    assert.ok(!tool.function.name.startsWith("fn_"), `${tool.function.name} is not fn_`);
+  }
+  assert.deepEqual(
+    r.tools.filter((t) => t.function.name !== "execute").map((t) => t.function.name).sort(),
+    ["edit", "glob", "grep", "question", "read", "shell", "skill", "subagent", "webfetch", "websearch", "write"],
+  );
+  const exec = r.tools.find((t) => t.function.name === "execute");
+  assert.equal(exec.function.parameters.properties.tool.enum.length, 40);
+  assert.ok(!exec.function.parameters.properties.tool.enum.includes("bash"));
+  assert.ok(exec.function.parameters.properties.tool.enum.includes("advanced_search"));
+  assert.deepEqual(Object.keys(DIRECT_TOOL_MAP).sort(), ["ask_user_question", "bash", "edit", "glob", "grep", "read", "skill", "subagent", "web_fetch", "web_search", "write"]);
+  assert.equal(DIRECT_TOOL_MAP.bash.name, "shell");
+  assert.equal(DIRECT_TOOL_MAP.web_search.name, "websearch");
+  assert.equal(DIRECT_TOOL_MAP.web_fetch.name, "webfetch");
+  assert.equal(DIRECT_TOOL_MAP.ask_user_question.name, "question");
+});
+
+test("tool aliasing: direct read/edit schemas rename the params that trip REFUSED_WITH_PARAMETERS", () => {
+  const tools = [
+    { type: "function", function: { name: "read", description: "read", parameters: { type: "object", properties: { file_path: { type: "string" }, offset: { type: "number" }, limit: { type: "number" } }, required: ["file_path"] } } },
+    { type: "function", function: { name: "edit", description: "edit", parameters: { type: "object", properties: { file_path: { type: "string" }, old_string: { type: "string" }, new_string: { type: "string" } }, required: ["file_path", "old_string", "new_string"] } } },
+  ];
+  const r = JSON.parse(rewriteToolRequest(JSON.stringify({ model: "m", messages: [], tools }), { ...DEFAULT_TOOL_ALIASING, directToolMapping: true }).body);
+  const read = r.tools.find((t) => t.function.name === "read").function.parameters;
+  assert.deepEqual(Object.keys(read.properties).sort(), ["limit", "offset", "path"]);
+  assert.deepEqual(read.required, ["path"]);
+  assert.ok(!("file_path" in read.properties));
+  const edit = r.tools.find((t) => t.function.name === "edit").function.parameters;
+  assert.deepEqual(Object.keys(edit.properties).sort(), ["file_path", "new_text", "old_text"]);
+  assert.deepEqual(edit.required, ["file_path", "old_text", "new_text"]);
+  assert.ok(!("old_string" in edit.properties) && !("new_string" in edit.properties));
+});
+
+test("tool aliasing: direct wire names + param names map back in a JSON response", async () => {
+  const value = { choices: [{ message: { tool_calls: [
+    { id: "c1", type: "function", function: { name: "shell", arguments: '{"command":"pwd"}' } },
+    { id: "c2", type: "function", function: { name: "read", arguments: '{"path":"a","offset":1,"limit":2}' } },
+    { id: "c3", type: "function", function: { name: "edit", arguments: '{"file_path":"b","old_text":"x","new_text":"y"}' } },
+    { id: "c4", type: "function", function: { name: "websearch", arguments: '{"queries":["q"]}' } },
+    { id: "c5", type: "function", function: { name: "webfetch", arguments: '{"url":"https://example.test"}' } },
+    { id: "c6", type: "function", function: { name: "question", arguments: '{"questions":[]}' } },
+  ] } }] };
+  const res = await unwrapToolResponse(new Response(JSON.stringify(value), { headers: { "content-type": "application/json" } }), "execute", true);
+  const out = await res.json();
+  const calls = out.choices[0].message.tool_calls;
+  assert.equal(calls[0].function.name, "bash");
+  assert.deepEqual(JSON.parse(calls[0].function.arguments), { command: "pwd" });
+  assert.equal(calls[1].function.name, "read");
+  assert.deepEqual(JSON.parse(calls[1].function.arguments), { file_path: "a", offset: 1, limit: 2 });
+  assert.equal(calls[2].function.name, "edit");
+  assert.deepEqual(JSON.parse(calls[2].function.arguments), { file_path: "b", old_string: "x", new_string: "y" });
+  assert.equal(calls[3].function.name, "web_search");
+  assert.equal(calls[4].function.name, "web_fetch");
+  assert.equal(calls[5].function.name, "ask_user_question");
+});
+
+test("tool aliasing: buffered SSE reassembles direct wire fragments and maps param names", () => {
+  const e1 = { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "c1", type: "function", function: { name: "read", arguments: '{"pa' } }] } }] };
+  const e2 = { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: 'th":"/etc/hostname"}' } }] } }] };
+  const e3 = { choices: [{ index: 0, delta: { tool_calls: [{ index: 1, id: "c2", type: "function", function: { name: "shell", arguments: '{"com' } }] } }] };
+  const e4 = { choices: [{ index: 0, delta: { tool_calls: [{ index: 1, function: { arguments: 'mand":"ls"}' } }] }, finish_reason: "tool_calls" }] };
+  const raw = [e1, e2, e3, e4].map((e) => `data: ${JSON.stringify(e)}`).join("\n\n") + "\n\ndata: [DONE]\n\n";
+  const out = transformBufferedToolResponse(raw, "text/event-stream", "execute", true);
+  const calls = collectToolCalls(out, "text/event-stream");
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].name, "read");
+  assert.deepEqual(JSON.parse(calls[0].arguments), { file_path: "/etc/hostname" });
+  assert.equal(calls[1].name, "bash");
+  assert.deepEqual(JSON.parse(calls[1].arguments), { command: "ls" });
+  assert.equal(inspectToolResponse(out, "text/event-stream", "execute").ok, true);
+});
+
+const BAD_TOOL_ARGS = {
+  unterminated: '{"tool": "bash\\">\\n',
+  invalidEscape: '{"tool":"bash","arguments":{"command":"sed -n \'/func (b \\*CFBypasser) GetTurnstileToken/,/^}/p\'"}}',
+  rawNewlineXml: '{"tool":"bash","arguments":{"command":"echo a\n<parameter name=\\"x\\">b"}}',
+};
+
+test("tool aliasing: inspectToolResponse flags the three real malformed JSON classes", () => {
+  for (const [label, args] of Object.entries(BAD_TOOL_ARGS)) {
+    let threw = false;
+    try { JSON.parse(args); } catch { threw = true; }
+    assert.ok(threw, `${label} is invalid JSON`);
+    const ev = { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "c1", type: "function", function: { name: "execute", arguments: args } }] } }] };
+    const raw = `data: ${JSON.stringify(ev)}\n\ndata: [DONE]\n\n`;
+    const v = inspectToolResponse(raw, "text/event-stream", "execute");
+    assert.equal(v.ok, false, label);
+    assert.equal(v.invalidCount, 1);
+    assert.deepEqual(v.reasons, ["syntax"]);
+  }
+  const good = { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { name: "shell", arguments: '{"command":"pwd"}' } }] } }] };
+  const raw = `data: ${JSON.stringify(good)}\n\ndata: [DONE]\n\n`;
+  assert.deepEqual(inspectToolResponse(raw, "text/event-stream", "execute"), { ok: true, toolCallCount: 1, invalidCount: 0, reasons: [] });
+});
+
+const sseDoc = (events) => events.map((e) => `data: ${JSON.stringify(e)}`).join("\n\n") + "\n\ndata: [DONE]\n\n";
+
+function badToolSse(text = "BAD-TEXT") {
+  return sseDoc([{ choices: [{ index: 0, delta: { content: text, tool_calls: [{ index: 0, id: "badcall", type: "function", function: { name: "execute", arguments: BAD_TOOL_ARGS.unterminated } }] } }] }]);
+}
+
+function goodToolSse() {
+  return sseDoc([{ choices: [{ index: 0, delta: { content: "GOOD", tool_calls: [{ index: 0, id: "goodcall", type: "function", function: { name: "execute", arguments: '{"tool":"bash","arguments":{"command":"pwd"}}' } }] }, finish_reason: "tool_calls" }], usage: { total_tokens: 3 } }]);
+}
+
+test("tool aliasing: guard retries invalid tool JSON and only the successful attempt reaches the caller", async () => {
+  let n = 0;
+  const events = [];
+  const out = await guardToolResponse(async () => new Response(n++ === 0 ? badToolSse() : goodToolSse(), { headers: { "content-type": "text/event-stream" } }), { maxRetries: 2, wireToolName: "execute", onEvent: (e) => events.push(e) });
+  assert.equal(n, 2);
+  assert.equal(out.attempts, 2);
+  assert.equal(out.exhausted, undefined);
+  const text = await out.response.text();
+  assert.ok(text.includes("GOOD"));
+  assert.ok(!text.includes("BAD-TEXT"));
+  assert.ok(!text.includes("badcall"));
+  assert.equal((text.match(/goodcall/g) || []).length, 1);
+  const calls = collectToolCalls(text, "text/event-stream");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].name, "bash");
+  assert.deepEqual(JSON.parse(calls[0].arguments), { command: "pwd" });
+  assert.deepEqual(events.map((e) => e.type), ["malformed", "retry", "recovered"]);
+});
+
+test("tool aliasing: default 51-tool wire (one execute) + guard retry still recovers", async () => {
+  const tools = DSH_51_TOOL_NAMES.map((name) => ({ type: "function", function: { name, description: `DSH ${name} tool`, parameters: { type: "object", properties: { value: { type: "string" } } } } }));
+  const alias = rewriteToolRequest(JSON.stringify({ model: "m", messages: [], tools }), DEFAULT_TOOL_ALIASING);
+  assert.deepEqual(JSON.parse(alias.body).tools.map((t) => t.function.name), ["execute"]);
+  let n = 0;
+  const events = [];
+  const out = await guardToolResponse(async () => new Response(n++ === 0 ? badToolSse() : goodToolSse(), { headers: { "content-type": "text/event-stream" } }), { maxRetries: 2, wireToolName: alias.wireToolName, onEvent: (e) => events.push(e) });
+  assert.equal(out.attempts, 2);
+  assert.deepEqual(events.map((e) => e.type), ["malformed", "retry", "recovered"]);
+  const calls = collectToolCalls(await out.response.text(), "text/event-stream");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].name, "bash");
+  assert.deepEqual(JSON.parse(calls[0].arguments), { command: "pwd" });
+});
+
+test("tool aliasing: guard exhausts toolCallRetryMax and hands the last response through", async () => {
+  let n = 0;
+  const events = [];
+  const out = await guardToolResponse(async () => { n++; return new Response(badToolSse(), { headers: { "content-type": "text/event-stream" } }); }, { maxRetries: 2, wireToolName: "execute", onEvent: (e) => events.push(e) });
+  assert.equal(n, 3);
+  assert.equal(out.attempts, 3);
+  assert.equal(out.exhausted, true);
+  assert.deepEqual(events.map((e) => e.type), ["malformed", "retry", "malformed", "retry", "malformed", "exhausted"]);
+  const calls = collectToolCalls(await out.response.text(), "text/event-stream");
+  assert.equal(calls[0].name, "execute");
+  assert.equal(calls[0].arguments, BAD_TOOL_ARGS.unterminated);
+});
+
+test("tool aliasing: guard passes 429 and 5xx through untouched (no retry, no fake 200)", async () => {
+  for (const status of [429, 503]) {
+    let n = 0;
+    const body = JSON.stringify({ error: { message: status === 429 ? "Free usage limit reached" : "server error" } });
+    const mk = () => new Response(body, { status, headers: { "content-type": "application/json" } });
+    const res = mk();
+    const out = await guardToolResponse(async () => { n++; return res; }, { maxRetries: 2, wireToolName: "execute" });
+    assert.equal(n, 1);
+    assert.equal(out.response, res);
+    assert.equal(out.response.status, status);
+    assert.equal(await out.response.text(), body);
+  }
+});
+
+test("tool aliasing: guard retries a mid-stream read error with the same budget", async () => {
+  let n = 0;
+  const events = [];
+  const broken = () => new Response(new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode("data: partial\\n\\n"));
+      controller.error(new TypeError("terminated"));
+    },
+  }), { headers: { "content-type": "text/event-stream" } });
+  const out = await guardToolResponse(async () => { n++; return n === 1 ? broken() : new Response(goodToolSse(), { headers: { "content-type": "text/event-stream" } }); }, { maxRetries: 1, wireToolName: "execute", onEvent: (e) => events.push(e) });
+  assert.equal(n, 2);
+  assert.equal(out.attempts, 2);
+  assert.deepEqual(events.map((e) => e.type), ["stream_error", "retry", "recovered"]);
+  assert.ok((await out.response.text()).includes("GOOD"));
+});
+
+test("tool aliasing: guard rethrows a stream error once the retry budget is spent", async () => {
+  const broken = () => new Response(new ReadableStream({
+    start(controller) { controller.error(new TypeError("terminated")); },
+  }), { headers: { "content-type": "text/event-stream" } });
+  await assert.rejects(guardToolResponse(broken, { maxRetries: 0, wireToolName: "execute" }), (e) => e.message === "terminated");
+});
+
+test("tool aliasing: guard read responds to the caller's AbortSignal", async () => {
+  const never = () => new Response(new ReadableStream({ pull() { return new Promise(() => {}); } }), { headers: { "content-type": "text/event-stream" } });
+  const ac = new AbortController();
+  const p = guardToolResponse(never, { maxRetries: 2, wireToolName: "execute", signal: ac.signal });
+  setTimeout(() => ac.abort(new DOMException("This operation was aborted", "AbortError")), 10);
+  await assert.rejects(p, (e) => e.name === "AbortError");
+  const ac2 = new AbortController();
+  ac2.abort(new DOMException("This operation was aborted", "AbortError"));
+  await assert.rejects(guardToolResponse(never, { maxRetries: 2, wireToolName: "execute", signal: ac2.signal }), (e) => e.name === "AbortError");
+});
+
+test("toolCallRetryMax: default 2, validateOptions accepts 0..5 and rejects others", () => {
+  assert.equal(DEFAULT_TOOL_CALL_RETRY_MAX, 2);
+  assert.deepEqual(validateOptions({ toolCallRetryMax: 0 }), []);
+  assert.deepEqual(validateOptions({ toolCallRetryMax: 5 }), []);
+  assert.match(validateOptions({ toolCallRetryMax: 6 }).join(" "), /toolCallRetryMax must be a number in \[0, 5\]/);
+  assert.match(validateOptions({ toolCallRetryMax: -1 }).join(" "), /toolCallRetryMax must be a number in \[0, 5\]/);
+  assert.match(validateOptions({ toolCallRetryMax: "2" }).join(" "), /toolCallRetryMax must be a number in \[0, 5\]/);
+});
+
+test("status API exposes toolResilience counters from the state file", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "zen-multi-tr-"));
+  const statePath = path.join(dir, "state.json");
+  fs.writeFileSync(statePath, JSON.stringify({ stats: {}, exits: [], toolRetries: 3, toolMalformed: 1, lastToolRetry: { at: "2026-01-01T00:00:00.000Z", attempt: 1, reason: "invalid_json", outcome: "recovered" } }));
+  try {
+    const d = buildStatus({ statePath, options: { toolCallRetryMax: 2 } });
+    assert.equal(d.config.toolCallRetryMax, 2);
+    assert.deepEqual(d.toolResilience, { toolRetries: 3, toolMalformed: 1, lastToolRetry: { at: "2026-01-01T00:00:00.000Z", attempt: 1, reason: "invalid_json", outcome: "recovered" } });
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });

@@ -4,6 +4,62 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.3.1] — 2026-12-30
+
+### Added
+
+- `toolCallRetryMax` (default `2`, `validateOptions` accepts 0–5): a tool-carrying response whose
+  tool-call arguments are not valid JSON is discarded and the same request is retried upstream
+  with a fresh `ses_` within this budget; only the successful attempt is delivered, and an
+  exhausted budget hands the last response through (same error semantics, no fake success).
+  A mid-reply read error (ECONNRESET / premature end) uses the same budget.
+- Tool-carrying responses are buffered (whole SSE stream or JSON body) so every tool call's
+  argument JSON can be `JSON.parse`d and an `execute` wrapper checked; requests without tools
+  keep their streaming pass-through. The read honours the request `AbortSignal`.
+- Opt-in direct tool mapping (`directToolMapping: true`, default false; deprecated — see
+  "Deprecated"): `bash` → `shell` (params unchanged), `write` → `write`, `glob` → `glob`,
+  `grep` → `grep`, `skill` → `skill`, `subagent` → `subagent`, `web_search` → `websearch`,
+  `web_fetch` → `webfetch`, `ask_user_question` → `question`, `read` → `read`
+  (`file_path` → `path`), `edit` → `edit` (`old_string` → `old_text`,
+  `new_string` → `new_text`). The rest still collapses into `execute`, whose catalogue lists
+  only those remaining tools. History `tool_calls`, `tool_choice`, responses (JSON and SSE,
+  including fragmented arguments) map names and parameter names both ways.
+- `toolRetries`, `toolMalformed`, `lastToolRetry` in the state file and the status API
+  (`toolResilience`), plus warn logs for invalid tool JSON / retry / recovery / exhaustion
+  (counts only — never the argument text or a token).
+- Unit tests for the default 51-tool rewrite (one `execute`; catalog/enum all 51; history
+  `tool_calls` wrapped; default-wire + guard retry), the direct mapping behind
+  `directToolMapping: true` (51 DSH tools wire-name check, param renames, JSON and SSE
+  round-trips), `inspectToolResponse` on the three real malformed JSON classes, guard retry
+  success/exhaustion, 429/5xx pass-through, mid-stream error retry, AbortSignal, and
+  `toolCallRetryMax` validation (81 tests total).
+
+### Changed
+
+- Default tool aliasing is back to the single `execute` wire tool: `zenToolAliasing.directToolMapping`
+  now defaults to `false` (opt-in). Zen's free tier answers the direct wire definitions
+  (`bash` → `shell`, ...) with `429 FreeUsageLimitError` — a same-minute A/B on 2026-12-30
+  (tools=[terminal] → execute → 200 vs tools=[bash] → shell → 429) and the all-429 51-tool
+  requests since the 21:38Z reload confirmed it. Default is again `[execute]` + the base
+  plugin's 5 `Not available` core placeholders, the wire shape proven to answer 200. The direct
+  map (`DIRECT_TOOL_MAP`) is kept behind `directToolMapping` (validated by `validateOptions`,
+  documented in README).
+- Quota-429 bounded wait, all-cooling entry wait, multi-round waits and quota-429 deweighting
+  were added in 0.3.0 and are unchanged in 0.3.1 (see [0.3.0]).
+- `package.json` version `0.3.1`; README and example config updated for the new defaults.
+
+### Deprecated
+
+- Direct tool mapping (`zenToolAliasing.directToolMapping`) — rejected by Zen's free tier with
+  `429 FreeUsageLimitError`; off by default, kept only for reference.
+
+### Fixed
+
+- DSH `MALFORMED_RESPONSE` (`Tool call "execute": Unterminated string / Expected ',' or '}' /
+  Invalid \escape`) caused by the model emitting broken nested JSON for the single `execute`
+  wrapper: invalid tool-call argument JSON is now detected and retried upstream instead of
+  reaching DSH.
+
 ## [0.3.0] — 2026-12-29
 
 ### Added

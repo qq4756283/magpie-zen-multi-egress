@@ -10,7 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { EgressPool, redactSpec, redactText, validateOptions, writeStateFile } from "./lib/egress.mjs";
-import { resolveToolAliasing, rewriteToolRequest, unwrapToolResponse } from "./lib/tool-aliasing.mjs";
+import { resolveToolAliasing, rewriteToolRequest, guardToolResponse, DEFAULT_TOOL_CALL_RETRY_MAX } from "./lib/tool-aliasing.mjs";
 import { startUiServer, DEFAULT_UI_PORT } from "./ui.mjs";
 
 const PROVIDER_ID = "zen-multi";
@@ -238,6 +238,8 @@ export const ZenMultiPlugin = async (input, options = {}) => {
   const problems = validateOptions(options);
   if (problems.length) throw new Error(`zen-multi: invalid options: ${problems.join("; ")}`);
   const toolAliasing = resolveToolAliasing(options);
+  const toolCallRetryMax = options.toolCallRetryMax === undefined ? DEFAULT_TOOL_CALL_RETRY_MAX : Number(options.toolCallRetryMax);
+  const toolStats = { toolRetries: 0, toolMalformed: 0, lastToolRetry: null };
   const { ZenFreePlugin } = await importZenFree();
   const base = await ZenFreePlugin(input, {});
   // Only pass what the caller set: an explicit undefined would override the
@@ -271,7 +273,7 @@ export const ZenMultiPlugin = async (input, options = {}) => {
     // 0600 sibling temp file + rename (writeStateFile), so a reader never sees
     // a half-written state file even while a request is being recorded.
     writeChain = writeChain
-      .then(() => writeStateFile(stateFile, pool.snapshot()))
+      .then(() => writeStateFile(stateFile, { ...pool.snapshot(), ...toolStats }))
       .catch((e) => log("warn", redactText(`zen-multi: cannot write ${stateFile}: ${e?.message ?? e}`)));
     return writeChain;
   };
@@ -290,11 +292,13 @@ export const ZenMultiPlugin = async (input, options = {}) => {
     const alias = toolAliasing.enabled
       ? rewriteToolRequest(rawBody, toolAliasing)
       : { body: rawBody, aliased: false, wireToolName: toolAliasing.wireToolName, toolCount: 0 };
-    if (alias.aliased && toolAliasing.debug) log("warn", `zen-multi: aliased ${alias.toolCount} agent tool(s) to ${alias.wireToolName}`);
+    if (alias.aliased && toolAliasing.debug) {
+      log("warn", `zen-multi: aliased ${alias.toolCount} agent tool(s): ${alias.directToolCount ?? 0} direct, ${alias.wrappedToolCount ?? 0} wrapped -> ${alias.wireToolName}`);
+    }
     const body = alias.body;
     const headers = new Headers(request.headers);
     const signal = request.signal;
-    const response = await pool.run(async (exit) => {
+    const runUpstream = () => pool.run(async (exit) => {
       const proxy = await envExitProxy(exit);
       // Every attempt gets its own ses_: reusing the one the base cached for
       // this DSH session keeps a 429 sticky across egresses (session affinity).
@@ -317,8 +321,40 @@ export const ZenMultiPlugin = async (input, options = {}) => {
         }
       },
     });
+    if (!alias.aliased) {
+      const response = await runUpstream();
+      await persist();
+      return response;
+    }
+    // Tool-carrying requests are buffered: every tool call's argument JSON is
+    // checked, and a malformed one is retried upstream within toolCallRetryMax.
+    const onToolEvent = (ev) => {
+      if (ev.type === "malformed") {
+        toolStats.toolMalformed++;
+        log("warn", `zen-multi: tool-call JSON invalid (attempt ${ev.attempt}, invalidCalls=${ev.invalidCount}, reason=${ev.reasons.join(",") || "syntax"})`);
+      } else if (ev.type === "retry") {
+        toolStats.toolRetries++;
+        toolStats.lastToolRetry = { at: new Date().toISOString(), attempt: ev.attempt, reason: ev.reason, outcome: "pending" };
+        log("warn", `zen-multi: retrying upstream for tool-call JSON (retry ${ev.attempt}/${toolCallRetryMax}, reason=${ev.reason})`);
+      } else if (ev.type === "recovered") {
+        if (toolStats.lastToolRetry) toolStats.lastToolRetry.outcome = "recovered";
+        log("warn", `zen-multi: tool-call JSON retry succeeded after ${ev.attempts} attempt(s)`);
+      } else if (ev.type === "exhausted") {
+        if (toolStats.lastToolRetry) toolStats.lastToolRetry.outcome = "exhausted";
+        log("warn", `zen-multi: tool-call JSON still invalid after ${ev.attempts} attempt(s); handing the last response through`);
+      } else if (ev.type === "stream_error") {
+        log("warn", `zen-multi: tool-call response stream failed on attempt ${ev.attempt} (${ev.error})`);
+      }
+    };
+    const guarded = await guardToolResponse(runUpstream, {
+      maxRetries: toolCallRetryMax,
+      wireToolName: alias.wireToolName,
+      signal,
+      onEvent: onToolEvent,
+      direct: toolAliasing.directToolMapping,
+    });
     await persist();
-    return alias.aliased ? unwrapToolResponse(response, alias.wireToolName) : response;
+    return guarded.response;
   };
 
   // Set after `base` is constructed; it is the base plugin's per-request fetch.
@@ -474,6 +510,7 @@ export const ZenMultiPlugin = async (input, options = {}) => {
         return out;
       },
       stateFile,
+      toolResilience: () => ({ ...toolStats }),
     },
   };
 };

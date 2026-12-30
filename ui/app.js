@@ -36,7 +36,7 @@
       ["cooldownSecs", cfg.cooldownSecs], ["selfCheckMs", cfg.selfCheckMs], ["selfCheckSecs", cfg.selfCheckSecs],
       ["freshCooldownSecs", cfg.freshCooldownSecs], ["timeoutMs", cfg.timeoutMs],
       ["quotaRetryThresholdSecs", cfg.quotaRetryThresholdSecs], ["quotaRetryBudgetMs", cfg.quotaRetryBudgetMs],
-      ["zenToolAliasing", cfg.zenToolAliasing ? JSON.stringify(cfg.zenToolAliasing) : null],
+      ["toolCallRetryMax", cfg.toolCallRetryMax], ["zenToolAliasing", cfg.zenToolAliasing ? JSON.stringify(cfg.zenToolAliasing) : null],
     ];
     for (const [k, v] of items) box.append(card(k, v));
     const labels = (cfg.exits || []).map((e) => `${e.label}${e.fresh === undefined ? "" : ` (fresh=${e.fresh}, retries=${e.retries ?? "—"})`}`);
@@ -85,6 +85,11 @@
     $("status").className = "badge " + (data.status === "ok" ? "ok" : data.status === "degraded" ? "bad" : "none");
     renderConfig(data.config || {});
     renderStats(data.stats, data.last);
+    if (data.toolResilience) {
+      const box = $("stats");
+      for (const [k, v] of [["toolRetries", data.toolResilience.toolRetries], ["toolMalformed", data.toolResilience.toolMalformed],
+        ["lastToolRetry", data.toolResilience.lastToolRetry ? JSON.stringify(data.toolResilience.lastToolRetry) : null]]) box.append(card(k, v));
+    }
     renderExits(data.exits || []);
     $("generated").textContent = `generated ${time(data.generatedAt)} · v${data.plugin?.version ?? "?"} · ${data.readOnly ? "read-only" : ""}`;
     $("statefile").textContent = data.state?.file ? `state: ${data.state.file}${data.state.available ? "" : " (missing)"}` : "state: disabled";
